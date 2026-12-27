@@ -22,7 +22,12 @@
         "path": "",
         "command": "",
         "pass_payload_stdin": false,
-        "rate_limit_per_hour": 0
+        "rate_limit_per_hour": 0,
+        "url": "",
+        "topic": "",
+        "token": "",
+        "transport": "exec",
+        "title_prefix": ""
       },
       {
         "name": "local-file",
@@ -31,7 +36,12 @@
         "path": "./var/alerts.jsonl",
         "command": "",
         "pass_payload_stdin": false,
-        "rate_limit_per_hour": 0
+        "rate_limit_per_hour": 0,
+        "url": "",
+        "topic": "",
+        "token": "",
+        "transport": "exec",
+        "title_prefix": ""
       }
     ]
   },

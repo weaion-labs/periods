@@ -28,6 +28,9 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
   - `stdout`
   - `file`
   - `exec` (user-defined command, user-defined credentials/env)
+  - `webhook` (JSON POST via curl, good for local/internal receivers)
+  - `ntfy` (typed config; uses curl transport)
+  - `gotify` (typed config; uses curl transport)
 - Supports optional AI advisor hook (`command` mode): Senthil passes alert JSON to your command and appends its advice to the alert evidence.
 
 ## Project layout
@@ -73,7 +76,18 @@ Send a test alert:
 blood run -- test-alert --config senthil.json
 ```
 
+List cases / stats:
+
+```sh
+blood run -- cases --config senthil.json
+blood run -- stats --config senthil.json
+```
+
 ## Config
+
+See `senthil.ntfy-gotify.example.json` for ntfy/gotify/webhook channel examples.
+
+
 
 `senthil.json` is the v1 config format.
 

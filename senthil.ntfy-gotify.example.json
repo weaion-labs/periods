@@ -1,0 +1,83 @@
+{
+  "name": "senthil",
+  "host": "my-server",
+  "poll_seconds": 5,
+  "state_dir": "./var",
+  "sources": [
+    {
+      "name": "auth",
+      "kind": "file",
+      "path": "/var/log/auth.log",
+      "parser": "sshd",
+      "command": ""
+    }
+  ],
+  "alerts": {
+    "dedup_window_seconds": 300,
+    "channels": [
+      {
+        "name": "console",
+        "kind": "stdout",
+        "min_severity": "low",
+        "path": "",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 0,
+        "url": "",
+        "topic": "",
+        "token": "",
+        "transport": "exec",
+        "title_prefix": ""
+      },
+      {
+        "name": "ntfy",
+        "kind": "ntfy",
+        "min_severity": "high",
+        "path": "",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 30,
+        "url": "https://ntfy.sh",
+        "topic": "${NTFY_TOPIC}",
+        "token": "${NTFY_TOKEN}",
+        "transport": "exec",
+        "title_prefix": "[senthil]"
+      },
+      {
+        "name": "gotify",
+        "kind": "gotify",
+        "min_severity": "high",
+        "path": "",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 30,
+        "url": "https://gotify.example.com",
+        "topic": "",
+        "token": "${GOTIFY_TOKEN}",
+        "transport": "exec",
+        "title_prefix": "[senthil]"
+      },
+      {
+        "name": "webhook-local",
+        "kind": "webhook",
+        "min_severity": "medium",
+        "path": "",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 60,
+        "url": "http://127.0.0.1:8080/senthil",
+        "topic": "",
+        "token": "${SENTHIL_WEBHOOK_TOKEN}",
+        "transport": "exec",
+        "title_prefix": ""
+      }
+    ]
+  },
+  "ai": {
+    "enabled": false,
+    "mode": "command",
+    "command": "",
+    "prompt_file": ""
+  },
+  "honeyports": []
+}

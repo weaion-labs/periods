@@ -22,6 +22,11 @@ pub struct ChannelCfg {
     command: str,
     pass_payload_stdin: bool,
     rate_limit_per_hour: u64,
+    url: str,
+    topic: str,
+    token: str,
+    transport: str,
+    title_prefix: str,
 }
 
 @derive(std.Json)
@@ -127,6 +132,10 @@ pub struct State {
     fail_count_by_ip: Map<str, u64>,
     last_alert_by_case: Map<str, u64>,
     cases: Vec<Case>,
+}
+
+pub fn default_channel() -> ChannelCfg {
+    ChannelCfg { name: "".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() }
 }
 
 pub fn default_state() -> State {
@@ -637,6 +646,106 @@ pub fn ai_advise(cfg: AiCfg, a: Alert, state_dir: str) -> str needs { std.sys.Fs
     s
 }
 
+pub fn join_url(base: str, suffix: str) -> str {
+    if base.ends_with("/") {
+        let b = base.clone()
+        b.push(suffix)
+        return b
+    }
+    let b = base.clone()
+    b.push("/")
+    b.push(suffix)
+    b
+}
+
+pub fn severity_priority_ntfy(sev: str) -> str {
+    if sev == "critical" { return "5" }
+    if sev == "high" { return "4" }
+    if sev == "medium" { return "3" }
+    if sev == "low" { return "2" }
+    "1"
+}
+
+pub fn severity_priority_gotify(sev: str) -> str {
+    if sev == "critical" { return "10" }
+    if sev == "high" { return "8" }
+    if sev == "medium" { return "5" }
+    if sev == "low" { return "3" }
+    "1"
+}
+
+pub fn shell_quote(s: str) -> str {
+    // Minimal single-quote escaping for sh -c payloads.
+    let out = "'"
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s[i..i+1]
+        if ch == "'" {
+            out.push("'\"'\"'")
+        } else {
+            out.push(ch)
+        }
+        i = i + 1
+    }
+    out.push("'")
+    out
+}
+
+pub fn run_shell(command: str, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    cmd.env = .Some(env.clone())
+    let _ = std.sys.Process.run(cmd)?
+}
+
+pub fn dispatch_ntfy(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let topic = resolve_env_value(ch.topic.clone())
+    if ch.url.is_empty() || topic.is_empty() { return }
+    let url = join_url(ch.url.clone(), topic)
+    let title = if ch.title_prefix.is_empty() { a.title.clone() } else { "${ch.title_prefix} ${a.title}" }
+    let msg = render_alert_text(a.clone())
+    let prio = severity_priority_ntfy(a.severity.clone())
+    let token = resolve_env_value(ch.token.clone())
+    let cmd = if token.is_empty() {
+        "curl -sS -m 10 -X POST ${shell_quote(url)} -H ${shell_quote("Title: ${title}")} -H ${shell_quote("Priority: ${prio}")} -H ${shell_quote("Tags: warning,senthil")} --data-binary @-"
+    } else {
+        "curl -sS -m 10 -X POST ${shell_quote(url)} -H ${shell_quote("Title: ${title}")} -H ${shell_quote("Priority: ${prio}")} -H ${shell_quote("Tags: warning,senthil")} -H ${shell_quote("Authorization: Bearer ${token}")} --data-binary @-"
+    }
+    // Pass message via stdin using printf to avoid shell quoting issues.
+    let full = "printf %s ${shell_quote(msg)} | ${cmd}"
+    let env = Vec.new<str>()
+    env.push("SENTHIL_ALERT_JSON=${std.json.encode(a.clone())}")
+    run_shell(full, env)?
+}
+
+pub fn dispatch_gotify(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let token = resolve_env_value(ch.token.clone())
+    if ch.url.is_empty() || token.is_empty() { return }
+    let url = "${ch.url}/message?token=${token}"
+    let title = if ch.title_prefix.is_empty() { a.title.clone() } else { "${ch.title_prefix} ${a.title}" }
+    let msg = render_alert_text(a.clone())
+    let prio = severity_priority_gotify(a.severity.clone())
+    let payload = "{\"title\":${std.json.encode(title)},\"message\":${std.json.encode(msg)},\"priority\":${prio}}"
+    let cmd = "curl -sS -m 10 -X POST ${shell_quote(url)} -H 'Content-Type: application/json' --data-binary ${shell_quote(payload)}"
+    let env = Vec.new<str>()
+    run_shell(cmd, env)?
+}
+
+pub fn dispatch_webhook(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    if ch.url.is_empty() { return }
+    let payload = std.json.encode(a.clone())
+    let token = resolve_env_value(ch.token.clone())
+    let cmd = if token.is_empty() {
+        "curl -sS -m 10 -X POST ${shell_quote(ch.url.clone())} -H 'Content-Type: application/json' --data-binary @-"
+    } else {
+        "curl -sS -m 10 -X POST ${shell_quote(ch.url.clone())} -H 'Content-Type: application/json' -H ${shell_quote("Authorization: Bearer ${token}")} --data-binary @-"
+    }
+    let full = "printf %s ${shell_quote(payload)} | ${cmd}"
+    let env = Vec.new<str>()
+    run_shell(full, env)?
+}
+
 pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     if severity_rank(a.severity.clone()) < severity_rank(ch.min_severity.clone()) {
         return
@@ -667,10 +776,20 @@ pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.
         env.push("SENTHIL_ALERT_SEVERITY=${a.severity}")
         env.push("SENTHIL_ALERT_CASE_ID=${a.case_id}")
         env.push("SENTHIL_ALERT_VERDICT=${a.verdict}")
-        // user env overrides/additions
-        // no dynamic iteration over map in config; keep simple: resolve common tokens in command via env vars above
         cmd.env = .Some(env)
         let _ = std.sys.Process.run(cmd)?
+        return
+    }
+    if ch.kind == "ntfy" {
+        dispatch_ntfy(a.clone(), ch)?
+        return
+    }
+    if ch.kind == "gotify" {
+        dispatch_gotify(a.clone(), ch)?
+        return
+    }
+    if ch.kind == "webhook" {
+        dispatch_webhook(a.clone(), ch)?
         return
     }
     // unknown channel type: ignore
@@ -714,7 +833,7 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
                 }
                 let j: u64 = 0
                 while j < channels.len() {
-                    let ch = channels.get_cloned(j) ?? ChannelCfg { name: "".clone(), kind: "stdout".clone(), min_severity: "high".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+                    let ch = channels.get_cloned(j) ?? default_channel()
                     dispatch_alert(a.clone(), ch, state_dir.clone())?
                     j = j + 1
                 }
@@ -797,7 +916,7 @@ pub fn default_config() -> Config {
         alerts: AlertsCfg {
             dedup_window_seconds: 300,
             channels: [
-                ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+                ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() }
             ],
         },
         ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone() },
@@ -812,6 +931,8 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  senthil simulate --config <file.json> --input <logfile> [--parser sshd|jsonl|raw]\n")?
     std.sys.Stdio.write_out("  senthil run-once --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil test-alert --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil cases --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil stats --config <file.json>\n")?
 }
 
 pub fn cmd_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -844,7 +965,7 @@ pub fn cmd_test_alert(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     }
     let i: u64 = 0
     while i < cfg.alerts.channels.len() {
-        let ch = cfg.alerts.channels.get_cloned(i) ?? ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+        let ch = cfg.alerts.channels.get_cloned(i) ?? ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() }
         let r = try { dispatch_alert(a.clone(), ch, cfg.state_dir.clone())? } catch { _ => () }
         r
         i = i + 1
@@ -898,6 +1019,44 @@ pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     0
 }
 
+pub fn cmd_cases(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path)? } catch { _ => default_state() }
+    let i: u64 = 0
+    while i < st.cases.len() {
+        let c = st.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        let line = "${c.id}\t${c.severity}\t${c.verdict}\t${c.score}\t${c.status}\t${c.title}\n"
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        i = i + 1
+    }
+    if st.cases.len() == 0 {
+        let _ = try { std.sys.Stdio.write_out("no cases\n")? } catch { _ => () }
+    }
+    0
+}
+
+pub fn cmd_stats(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path)? } catch { _ => default_state() }
+    let total = st.cases.len()
+    let open_count: u64 = 0
+    let critical: u64 = 0
+    let high: u64 = 0
+    let i: u64 = 0
+    while i < st.cases.len() {
+        let c = st.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.status == "open" { open_count = open_count + 1 }
+        if c.severity == "critical" { critical = critical + 1 }
+        if c.severity == "high" { high = high + 1 }
+        i = i + 1
+    }
+    let line = "cases=${total} open=${open_count} critical=${critical} high=${high}\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
     let cmd = if args.len() > 0 { args.get_cloned(0) ?? "" } else { "" }
@@ -937,6 +1096,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
     if cmd == "run-once" {
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
         return cmd_run_once(cfg_path)
+    }
+    if cmd == "cases" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_cases(cfg_path)
+    }
+    if cmd == "stats" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_stats(cfg_path)
     }
     std.sys.Stdio.eprintln("senthil: unknown command: ${cmd}")
     let _ = try { print_usage()? } catch { _ => () }
