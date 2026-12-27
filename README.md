@@ -34,7 +34,7 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
 - Allowlists/suppressions via `policy` (ignore known IPs/rules).
 - Case workflow: `cases`, `case-show`, `resolve`, `stats`.
 - Local HTML dashboard/report: `report` writes `var/dashboard.html`.
-- Run loop: `run-loop --iterations N` (uses configured poll interval between ticks).
+- Run loop: `run-loop --iterations N` (`0` = run forever; uses configured poll interval between ticks).
 - AI advisor modes: `command` or `local_http` (localhost-only).
 - Supports optional AI advisor hook (`command` mode): Senthil passes alert JSON to your command and appends its advice to the alert evidence.
 
@@ -94,20 +94,17 @@ blood run -- run-loop --config senthil.json --iterations 3
 
 ## Config
 
-See `senthil.ntfy-gotify.example.json` for ntfy/gotify/webhook channel examples.
-
-
-
-`senthil.json` is the v1 config format.
+Use `senthil.json` as the base template. See `senthil.ntfy-gotify.example.json` for ntfy/gotify/webhook channel examples.
 
 Important fields:
 
 - `state_dir`: where Senthil stores `state.json` and alert logs.
 - `sources[]`: `file` or `command` collectors.
-- `alerts.channels[]`: alert destinations.
-- `ai`: optional advisor hook.
+- `alerts.channels[]`: alert destinations (`stdout`, `file`, `exec`, `webhook`, `ntfy`, `gotify`).
+- `policy`: allow/suppress IPs and suppress rules.
+- `ai`: optional advisor hook (`command` or `local_http` localhost-only).
 
-Example:
+Minimal example (matches current strict JSON schema):
 
 ```json
 {
@@ -116,60 +113,26 @@ Example:
   "poll_seconds": 5,
   "state_dir": "./var",
   "sources": [
-    {
-      "name": "auth",
-      "kind": "file",
-      "path": "/var/log/auth.log",
-      "parser": "sshd",
-      "command": ""
-    },
-    {
-      "name": "ssh-journal",
-      "kind": "command",
-      "path": "",
-      "command": "journalctl -u ssh --since '5 minutes ago' --no-pager",
-      "parser": "sshd"
-    }
+    { "name": "auth", "kind": "file", "path": "/var/log/auth.log", "parser": "sshd", "command": "" }
   ],
   "alerts": {
     "dedup_window_seconds": 300,
     "channels": [
       {
-        "name": "console",
-        "kind": "stdout",
-        "min_severity": "low",
-        "path": "",
-        "command": "",
-        "pass_payload_stdin": false,
-        "rate_limit_per_hour": 0
+        "name": "console", "kind": "stdout", "min_severity": "low",
+        "path": "", "command": "", "pass_payload_stdin": false, "rate_limit_per_hour": 0,
+        "url": "", "topic": "", "token": "", "transport": "exec", "title_prefix": ""
       },
       {
-        "name": "local-file",
-        "kind": "file",
-        "min_severity": "info",
-        "path": "./var/alerts.jsonl",
-        "command": "",
-        "pass_payload_stdin": false,
-        "rate_limit_per_hour": 0
-      },
-      {
-        "name": "telegram",
-        "kind": "exec",
-        "min_severity": "high",
-        "path": "",
-        "command": "curl -sS -X POST https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage --data-urlencode chat_id=$TELEGRAM_CHAT_ID --data-urlencode text=\"$SENTHIL_ALERT_TEXT\"",
-        "pass_payload_stdin": false,
-        "rate_limit_per_hour": 30
+        "name": "ntfy", "kind": "ntfy", "min_severity": "high",
+        "path": "", "command": "", "pass_payload_stdin": false, "rate_limit_per_hour": 30,
+        "url": "https://ntfy.sh", "topic": "${NTFY_TOPIC}", "token": "${NTFY_TOKEN}", "transport": "exec", "title_prefix": "[senthil]"
       }
     ]
   },
-  "ai": {
-    "enabled": false,
-    "mode": "command",
-    "command": "cat $SENTHIL_AI_PROMPT_FILE | your-ai-command",
-    "prompt_file": "./var/ai-prompt.json"
-  },
-  "honeyports": []
+  "ai": { "enabled": false, "mode": "command", "command": "", "prompt_file": "", "http_url": "" },
+  "honeyports": [],
+  "policy": { "allow_ips": ["127.0.0.1","::1"], "suppress_ips": [], "suppress_rules": [] }
 }
 ```
 
@@ -219,14 +182,17 @@ This keeps provider credentials and TLS outside the Blood binary.
 
 - Simple line parsers (not a full SIEM parser set).
 - Local JSON state files (no central fleet backend yet).
-- Polling/one-shot execution (`run-once`), not a long-running daemon supervisor.
+- `run-loop` can run continuously, but production supervision should still be done by systemd/cron/supervisor.
 - No built-in TLS transport (by design in v1).
+- Command sources are deduped by seen line fingerprint (bounded local history).
+- Local file sources track byte offsets and reset on log rotation.
 - Blood is pre-alpha; pin toolchain and expect breaking changes.
 
 ## Next steps
 
-- Add a real tail/follow mode with safe offsets.
-- Add more parsers (nginx, sudo, nftables).
-- Add honeyport collector process (high-port only, unprivileged).
-- Add case listing/show commands.
-- Add optional local HTTP AI mode for localhost-only model endpoints.
+- Add real honeyport listener (high-port, observe-only).
+- Add canary token/file watcher.
+- Add nginx/sudo/nftables parsers.
+- Add stronger sliding time windows and per-rule tuning.
+- Add fleet relay/central view (observe-only).
+- Add systemd unit and `senthil init`.
