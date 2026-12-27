@@ -77,6 +77,17 @@ pub struct ExportBundle {
     cases: Vec<Case>,
 }
 
+pub const MAX_CASES: u64 = 500
+pub const MAX_LOG_BYTES: u64 = 5242880
+pub const MAX_LOG_LINES: u64 = 5000
+pub const MAX_TRACKED_IPS: u64 = 2000
+pub const MAX_LOGIN_IPS: u64 = 500
+
+@derive(std.Json)
+pub struct LoginState {
+    ips: Vec<str>,
+}
+
 @derive(std.Json)
 pub struct WebBundle {
     host: str,
@@ -515,22 +526,23 @@ pub fn findings_for_event(ev: Event, mut state: State, now_sec: u64, window_seco
     if ev.kind == "ssh_failed_password" || ev.kind == "ssh_invalid_user" {
         let ip = ev.src_ip.clone()
         let next = record_failure_window(mut state, ip.clone(), now_sec, window_seconds)
-        out.push(Finding {
-            rule_id: "SSH_AUTH_FAILURE".clone(),
-            severity: "medium".clone(),
-            score: 15,
-            title: "SSH authentication failure".clone(),
-            evidence: ev.message.clone(),
-            src_ip: ip.clone(),
-            user: ev.user.clone(),
-        })
         if next >= 5 {
             out.push(Finding {
                 rule_id: "SSH_FAIL_BURST".clone(),
-                severity: "high".clone(),
-                score: 70,
+                severity: "low".clone(),
+                score: 20,
                 title: "SSH failure burst from one IP".clone(),
                 evidence: "failures=$next ip=$ip".clone(),
+                src_ip: ip.clone(),
+                user: ev.user.clone(),
+            })
+        } else {
+            out.push(Finding {
+                rule_id: "SSH_AUTH_FAILURE".clone(),
+                severity: "low".clone(),
+                score: 10,
+                title: "SSH authentication failure".clone(),
+                evidence: ev.message.clone(),
                 src_ip: ip.clone(),
                 user: ev.user.clone(),
             })
@@ -583,8 +595,8 @@ pub fn findings_for_event(ev: Event, mut state: State, now_sec: u64, window_seco
     if ev.kind == "honeyport_connect" {
         out.push(Finding {
             rule_id: "HONEYPORT_HIT".clone(),
-            severity: "high".clone(),
-            score: 75,
+            severity: "medium".clone(),
+            score: 45,
             title: "Honeyport connection observed".clone(),
             evidence: ev.message.clone(),
             src_ip: ev.src_ip.clone(),
@@ -651,6 +663,17 @@ pub fn recommendations_for(rule_id: str) -> Vec<str> {
         out.push("Verify no successful login followed this burst.".clone())
         return out
     }
+    if rule_id == "SSH_NEW_LOGIN_IP" {
+        out.push("Confirm this login was you and from a device you recognize.".clone())
+        out.push("If not, check authorized_keys, sudo use, and active sessions.".clone())
+        out.push("Rotate keys or credentials if the login was not expected.".clone())
+        return out
+    }
+    if rule_id == "SSH_BOT_NOISE" {
+        out.push("Background bot noise. Resolve when convenient.".clone())
+        out.push("Only act if a high or critical alert appears.".clone())
+        return out
+    }
     if rule_id == "SSH_SUCCESS_AFTER_FAILURES" {
         out.push("Treat as high priority: verify the account and source IP.".clone())
         out.push("Check for new SSH keys, sudo use, and unusual sessions.".clone())
@@ -684,11 +707,23 @@ pub fn upsert_case(mut state: State, host: str, f: Finding, t: str) -> Case {
     while i < state.cases.len() {
         let c = state.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
         if c.key == key && c.status != "resolved" {
-            let score = clamp_score(c.score + f.score)
-            let sev = severity_name(score)
-            let verdict = verdict_for(score)
+            let noise = f.rule_id == "SSH_BOT_NOISE"
+            let score = if noise { 10 } else { clamp_score(c.score + f.score) }
+            let sev = if noise { "low".clone() } else { severity_name(score) }
+            let verdict = if noise { "needs_review".clone() } else { verdict_for(score) }
             let evidence = c.evidence.clone()
-            if evidence.len() < 20 { evidence.push(f.evidence.clone()) }
+            if evidence.len() < 20 {
+                evidence.push(f.evidence.clone())
+            } else {
+                let fresh = Vec.new<str>()
+                let k: u64 = 1
+                while k < evidence.len() {
+                    fresh.push(evidence.get_cloned(k) ?? "")
+                    k = k + 1
+                }
+                fresh.push(f.evidence.clone())
+                evidence = fresh
+            }
             let updated = Case {
                 id: c.id.clone(),
                 key: c.key.clone(),
@@ -720,14 +755,15 @@ pub fn upsert_case(mut state: State, host: str, f: Finding, t: str) -> Case {
         }
         i = i + 1
     }
-    let score = clamp_score(f.score)
+    let noise = f.rule_id == "SSH_BOT_NOISE"
+    let score = if noise { 10 } else { clamp_score(f.score) }
     let c = Case {
         id: make_case_id(host, f.rule_id.clone(), f.src_ip.clone(), t.clone()),
         key: key,
         status: "open".clone(),
-        severity: severity_name(score).clone(),
+        severity: if noise { "low".clone() } else { severity_name(score).clone() },
         score: score,
-        verdict: verdict_for(score).clone(),
+        verdict: if noise { "needs_review".clone() } else { verdict_for(score).clone() },
         title: f.title.clone(),
         summary: f.title.clone(),
         first_seen: t.clone(),
@@ -804,8 +840,25 @@ pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+pub fn count_text_lines(s: str) -> u64 {
+    let n: u64 = 0
+    for _line in s.lines() { n = n + 1 }
+    n
+}
+
 pub fn append_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let existing = if std.sys.Fs.exists(path.clone())? { std.sys.Fs.read_text(path.clone())? } else { "" }
+    if existing.is_empty() {
+        write_text_file(path, content)?
+        return
+    }
+    let too_big = existing.len() + content.len() > MAX_LOG_BYTES || count_text_lines(existing.clone()) >= MAX_LOG_LINES
+    if too_big {
+        let backup = "${path}.1"
+        let _ = try { write_text_file(backup, existing)? } catch { _ => () }
+        write_text_file(path, content)?
+        return
+    }
     let next = existing
     next.push(content)
     std.sys.Fs.write_atomic(path, std.bytes.of_str(next))?
@@ -913,10 +966,22 @@ pub fn shell_quote(s: str) -> str {
 }
 
 pub fn run_shell(command: str, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let full = ""
+    let i: u64 = 0
+    while i < env.len() {
+        let e = env.get_cloned(i) ?? ""
+        let idx = try { e.find("=")? } catch { _ => 0 }
+        if idx > 0 {
+            let key = e[0..idx].clone()
+            let val = e[(idx+1)..e.len()].clone()
+            full.push("export ${key}=${shell_quote(val)}; ")
+        }
+        i = i + 1
+    }
+    full.push(command.clone())
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, command)
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, full)
     let _ = std.sys.Process.run(cmd)?
 }
 
@@ -1060,6 +1125,116 @@ pub fn save_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoE
     write_text_file(path, text)?
 }
 
+pub fn default_login_state() -> LoginState {
+    LoginState { ips: [] }
+}
+
+pub fn load_login_state(path: str) -> LoginState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path.clone())? { return default_login_state() }
+    let text = std.sys.Fs.read_text(path)?
+    let ls = try { std.json.decode<LoginState>(text)? } catch { _ => default_login_state() }
+    ls
+}
+
+pub fn note_login_ip(state_dir: str, ip: str) -> bool needs { std.sys.Fs } {
+    if ip.is_empty() { return false }
+    let path = "${state_dir}/logins.json"
+    let ls = try { load_login_state(path.clone())? } catch { _ => default_login_state() }
+    if vec_has(ls.ips.clone(), ip.clone()) { return false }
+    let fresh = Vec.new<str>()
+    if ls.ips.len() >= MAX_LOGIN_IPS {
+        let start = ls.ips.len() - (MAX_LOGIN_IPS - 1)
+        let i = start
+        while i < ls.ips.len() {
+            fresh.push(ls.ips.get_cloned(i) ?? "")
+            i = i + 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < ls.ips.len() {
+            fresh.push(ls.ips.get_cloned(i) ?? "")
+            i = i + 1
+        }
+    }
+    fresh.push(ip.clone())
+    let next = LoginState { ips: fresh }
+    let _ = try { write_text_file(path, std.json.encode(next))? } catch { _ => () }
+    true
+}
+
+pub fn prune_state(mut state: State, now_sec: u64, window_seconds: u64) {
+    let cutoff = if now_sec > window_seconds { now_sec - window_seconds } else { 0 }
+    let ip_keys = state.fail_times_by_ip.keys()
+    let ki: u64 = 0
+    while ki < ip_keys.len() {
+        let ip = ip_keys.get_cloned(ki) ?? ""
+        let times = state.fail_times_by_ip.lookup(ip.clone()) ?? []
+        let fresh = Vec.new<u64>()
+        let latest: u64 = 0
+        let tj: u64 = 0
+        while tj < times.len() {
+            let t = times.get_cloned(tj) ?? 0
+            if t > cutoff {
+                fresh.push(t)
+                if t > latest { latest = t }
+            }
+            tj = tj + 1
+        }
+        if fresh.len() > 0 {
+            state.fail_times_by_ip.insert(ip.clone(), fresh)
+        } else {
+            let _ = state.fail_times_by_ip.remove(ip.clone())
+            let _ = state.fail_count_by_ip.remove(ip)
+        }
+        ki = ki + 1
+    }
+    while state.fail_times_by_ip.len() > MAX_TRACKED_IPS {
+        let ks = state.fail_times_by_ip.keys()
+        if ks.len() == 0 { break }
+        let ip = ks.get_cloned(0) ?? ""
+        let _ = state.fail_times_by_ip.remove(ip.clone())
+        let _ = state.fail_count_by_ip.remove(ip)
+    }
+    // Keep open cases, drop the oldest resolved cases once over the cap.
+    while state.cases.len() > MAX_CASES {
+        let drop_i: u64 = 0
+        let found = false
+        let ci: u64 = 0
+        while ci < state.cases.len() {
+            let c = state.cases.get_cloned(ci) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+            if !found && c.status == "resolved" { drop_i = ci; found = true }
+            ci = ci + 1
+        }
+        if !found { break }
+        let fresh = Vec.new<Case>()
+        let cj: u64 = 0
+        while cj < state.cases.len() {
+            if cj != drop_i {
+                fresh.push(state.cases.get_cloned(cj) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] })
+            }
+            cj = cj + 1
+        }
+        state.cases = fresh
+    }
+    // Drop alert timestamps for cases that no longer exist.
+    let ids = Vec.new<str>()
+    let ii: u64 = 0
+    while ii < state.cases.len() {
+        let c = state.cases.get_cloned(ii) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        ids.push(c.id)
+        ii = ii + 1
+    }
+    let ak = state.last_alert_by_case.keys()
+    let ai: u64 = 0
+    while ai < ak.len() {
+        let k = ak.get_cloned(ai) ?? ""
+        if !vec_has(ids.clone(), k.clone()) {
+            let _ = state.last_alert_by_case.remove(k)
+        }
+        ai = ai + 1
+    }
+}
+
 pub fn write_heartbeat(cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
     let hb = Heartbeat {
         host: cfg.host.clone(),
@@ -1101,11 +1276,30 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
     let ev_opt = parse_line(parser, line, host.clone(), source)
     if ev_opt is .Some(ev) {
         let now_sec = now_seconds()
-        let findings = findings_for_event(ev, mut state, now_sec, dedup_window_seconds)
+        let findings = findings_for_event(ev.clone(), mut state, now_sec, dedup_window_seconds)
+        if ev.kind == "ssh_accepted" {
+            if note_login_ip(state_dir.clone(), ev.src_ip.clone()) {
+                if !findings_has_rule(findings.clone(), "SSH_SUCCESS_AFTER_FAILURES") {
+                    findings.push(Finding {
+                        rule_id: "SSH_NEW_LOGIN_IP".clone(),
+                        severity: "high".clone(),
+                        score: 80,
+                        title: "Successful login from new IP".clone(),
+                        evidence: "ip=${ev.src_ip} user=${ev.user}".clone(),
+                        src_ip: ev.src_ip.clone(),
+                        user: ev.user.clone(),
+                    })
+                }
+            }
+        }
         let i: u64 = 0
         while i < findings.len() {
-            let f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
-            let suppressed = is_suppressed(policy.clone(), f.clone())
+            let raw_f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
+            let suppressed_raw = is_suppressed(policy.clone(), raw_f.clone())
+            let f = if raw_f.rule_id == "SSH_AUTH_FAILURE" || raw_f.rule_id == "SSH_FAIL_BURST" {
+                Finding { rule_id: "SSH_BOT_NOISE".clone(), severity: "low".clone(), score: 0, title: "SSH login attempts (bot noise)".clone(), evidence: raw_f.evidence.clone(), src_ip: "".clone(), user: "".clone() }
+            } else { raw_f.clone() }
+            let suppressed = suppressed_raw || is_suppressed(policy.clone(), f.clone())
             if !suppressed && severity_rank(f.severity.clone()) >= 2 {
             let t = now_wall_text()
             let c = upsert_case(mut state, host.clone(), f, t.clone())
@@ -1230,6 +1424,10 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  senthil resolve --config <file.json> --id <case_id>\n")?
     std.sys.Stdio.write_out("  senthil stats --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil report --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil resolve-all --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil prune --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil purge-resolved --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil storage --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil export --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil honey --config <file.json> [--port <n>] [--count <n|0=forever>]\n")?
     std.sys.Stdio.write_out("  senthil canary-init --config <file.json> --name <n> --path <file>\n")?
@@ -1336,6 +1534,7 @@ pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
             _ => std.sys.Stdio.eprintln("senthil: canary source failed")
         }
     }
+    prune_state(mut mut_state, now_seconds(), cfg.alerts.dedup_window_seconds)
     let _ = try { save_state(state_path, mut_state)? } catch { _ => () }
     write_heartbeat(cfg.clone())
     let _ = cmd_report(cfg_path.clone())
@@ -1558,6 +1757,82 @@ pub fn cmd_resolve(cfg_path: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Std
     0
 }
 
+pub fn cmd_prune(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path.clone())? } catch { _ => default_state() }
+    prune_state(mut st, now_seconds(), cfg.alerts.dedup_window_seconds)
+    let _ = try { save_state(state_path, st.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to save state"); return 1 } }
+    let _ = try { std.sys.Stdio.write_out("pruned: cases=${st.cases.len()} tracked_ips=${st.fail_times_by_ip.len()}\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_resolve_all(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let ok = web_resolve_all(cfg_path)
+    if !ok { std.sys.Stdio.eprintln("senthil: failed to resolve all"); return 1 }
+    let _ = try { std.sys.Stdio.write_out("resolved all open cases\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_purge_resolved(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path.clone())? } catch { _ => default_state() }
+    let keep = Vec.new<Case>()
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < st.cases.len() {
+        let c = st.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.status == "resolved" { removed = removed + 1 } else { keep.push(c) }
+        i = i + 1
+    }
+    let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, fail_times_by_ip: st.fail_times_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: keep }
+    let _ = try { save_state(state_path, next)? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to save state"); return 1 } }
+    let _ = try { std.sys.Stdio.write_out("purged resolved cases: ${removed}\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_storage(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path)? } catch { _ => default_state() }
+    let files = Vec.new<str>()
+    files.push("state.json".clone())
+    files.push("alerts.jsonl".clone())
+    files.push("alerts.jsonl.1".clone())
+    files.push("alerts-log.jsonl".clone())
+    files.push("alerts-log.jsonl.1".clone())
+    files.push("dashboard.html".clone())
+    files.push("logins.json".clone())
+    files.push("heartbeat.json".clone())
+    files.push("honey-events.jsonl".clone())
+    files.push("canary-events.jsonl".clone())
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < files.len() {
+        let name = files.get_cloned(i) ?? ""
+        let path = "${cfg.state_dir}/${name}"
+        let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+        if exists {
+            let sz = try { let s = std.sys.Fs.stat(path)?; s.len } catch { _ => 0 }
+            total = total + sz
+            let _ = try { std.sys.Stdio.write_out("${name}: ${sz} bytes\n")? } catch { _ => () }
+        }
+        i = i + 1
+    }
+    let open: u64 = 0
+    let resolved: u64 = 0
+    let ci: u64 = 0
+    while ci < st.cases.len() {
+        let c = st.cases.get_cloned(ci) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.status == "resolved" { resolved = resolved + 1 } else { open = open + 1 }
+        ci = ci + 1
+    }
+    let _ = try { std.sys.Stdio.write_out("total: ${total} bytes | cases=${st.cases.len()} open=${open} resolved=${resolved} tracked_ips=${st.fail_times_by_ip.len()}\n")? } catch { _ => () }
+    0
+}
+
 pub fn html_escape(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 }
@@ -1650,6 +1925,22 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
         let id = arg_value(args.clone(), "--id")
         if cfg_path.is_empty() || id.is_empty() { std.sys.Stdio.eprintln("senthil: --config and --id required"); return 1 }
         return cmd_resolve(cfg_path, id)
+    }
+    if cmd == "resolve-all" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_resolve_all(cfg_path)
+    }
+    if cmd == "prune" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_prune(cfg_path)
+    }
+    if cmd == "purge-resolved" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_purge_resolved(cfg_path)
+    }
+    if cmd == "storage" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_storage(cfg_path)
     }
     if cmd == "report" {
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
@@ -2340,10 +2631,12 @@ function renderDetail() {
   const c = S.cases.find(x => x.id === S.selected);
   if (!c) { d.appendChild(el('div', 'empty', 'Select a case to inspect its record.')); return; }
   const kp = String(c.key || '').split('|');
-  const source = kp.length >= 3 && kp[2] ? kp[2] : 'unknown source';
+  let source = kp.length >= 3 && kp[2] ? kp[2] : 'unknown source';
+  const isNoise = kp[1] === 'SSH_BOT_NOISE';
+  if (isNoise) source = 'all IPs (bot traffic)';
   d.appendChild(el('div', 'eyebrow', 'Case file'));
   d.appendChild(el('h2', '', c.title));
-  d.appendChild(el('p', 'lead', c.count + ' recorded event' + (c.count === 1 ? '' : 's') + ' from ' + source + '. Latest activity ' + fmtTime(c.last_seen) + '.'));
+  d.appendChild(el('p', 'lead', (isNoise ? c.count + ' failed SSH attempt' + (c.count === 1 ? '' : 's') + ' from bots.' : c.count + ' recorded event' + (c.count === 1 ? '' : 's') + ' from ' + source + '.') + ' Latest activity ' + fmtTime(c.last_seen) + '.'));
   const facts = el('div', 'facts');
   function fact(k, v) { const f = el('div', 'fact'); f.appendChild(el('div', 'k', k)); f.appendChild(el('div', 'v', v)); facts.appendChild(f); }
   fact('Severity', c.severity);
@@ -2609,4 +2902,39 @@ pub fn cmd_service_files(cfg_path: str, mode: str, out_arg: str, bin_arg: str) -
     }
     let _ = try { std.sys.Stdio.write_out("units written to ${out_dir} (mode=${mode})\n")? } catch { _ => () }
     0
+}
+
+test "bot noise case stays low" {
+    let st = default_state()
+    let f = Finding { rule_id: "SSH_BOT_NOISE".clone(), severity: "low".clone(), score: 0, title: "SSH login attempts (bot noise)".clone(), evidence: "x".clone(), src_ip: "".clone(), user: "".clone() }
+    let c1 = upsert_case(mut st, "h", f.clone(), "t1")
+    let c2 = upsert_case(mut st, "h", f, "t2")
+    assert c1.severity == "low"
+    assert c2.severity == "low"
+    assert c2.score == 10
+    assert c2.count == 2
+}
+
+test "prune keeps open cases and expires tracked ips" {
+    let st = default_state()
+    st.fail_times_by_ip.insert("old".clone(), [10])
+    st.fail_times_by_ip.insert("fresh".clone(), [990])
+    let i: u64 = 0
+    while i < 510 {
+        let status = if i < 5 { "open".clone() } else { "resolved".clone() }
+        st.cases.push(Case { id: "id-${i}".clone(), key: "k-${i}".clone(), status: status, severity: "low".clone(), score: 10, verdict: "needs_review".clone(), title: "t".clone(), summary: "t".clone(), first_seen: "t".clone(), last_seen: "t".clone(), count: 1, evidence: [], recommended_next_steps: [] })
+        i = i + 1
+    }
+    prune_state(mut st, 1000, 300)
+    assert st.cases.len() == MAX_CASES
+    let open: u64 = 0
+    let ci: u64 = 0
+    while ci < st.cases.len() {
+        let c = st.cases.get_cloned(ci) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.status == "open" { open = open + 1 }
+        ci = ci + 1
+    }
+    assert open == 5
+    assert st.fail_times_by_ip.len() == 1
+    assert st.fail_times_by_ip.lookup("fresh".clone()).is_some()
 }
