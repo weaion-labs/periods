@@ -1,0 +1,21 @@
+[Unit]
+Description=Senthil observe-only honeyport listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=senthil
+Group=senthil
+# One instance per port. Adjust --port and config path.
+ExecStart=/usr/local/bin/senthil honey --config /etc/senthil/senthil.json --port 2222 --count 0
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/senthil
+
+[Install]
+WantedBy=multi-user.target

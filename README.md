@@ -22,7 +22,11 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
   - `SSH_SUCCESS_AFTER_FAILURES`
   - `SSH_AUTH_CLOSE`
   - `PRIVILEGED_ACTIVITY`
-- Tracks local state and cases in JSON files.
+  - `HONEYPORT_HIT`
+  - `CANARY_TOUCHED`
+  - `CANARY_MISSING`
+- SSH failure bursts use a real sliding time window (`dedup_window_seconds` is the window).
+- Tracks local state and cases in JSON files (atomic writes), plus `heartbeat.json`.
 - Emits structured JSON alerts.
 - Supports multi-channel alert dispatch:
   - `stdout`
@@ -35,8 +39,12 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
 - Case workflow: `cases`, `case-show`, `resolve`, `stats`.
 - Local HTML dashboard/report: `report` writes `var/dashboard.html`.
 - Run loop: `run-loop --iterations N` (`0` = run forever; uses configured poll interval between ticks).
-- AI advisor modes: `command` or `local_http` (localhost-only).
-- Supports optional AI advisor hook (`command` mode): Senthil passes alert JSON to your command and appends its advice to the alert evidence.
+- AI advisor modes: `command` or `local_http` (localhost-only; supports Ollama-style `{"response": "..."}` wrapper and `model` field).
+- Optional AI advice is appended to alert evidence; AI never takes actions.
+- Alert channels honor `rate_limit_per_hour`; `exec` supports `pass_payload_stdin`.
+- Observe-only honeyport listener (high ports, TCP, fake banner, records source IP, no shell/auth/outbound).
+- Canary token files: `canary-init` plants a decoy file; `canary-check` raises critical alerts if it is modified or missing.
+- Export bundle for fleet shipping: `export` writes `var/export.json`.
 
 ## Project layout
 
@@ -89,7 +97,23 @@ blood run -- stats --config senthil.json
 blood run -- case-show --config senthil.json --id <case_id>
 blood run -- resolve --config senthil.json --id <case_id>
 blood run -- report --config senthil.json
+blood run -- export --config senthil.json
 blood run -- run-loop --config senthil.json --iterations 3
+blood run -- run-loop --config senthil.json --iterations 0
+```
+
+Honeyport listener (separate process, high port only, observe-only):
+
+```sh
+blood run -- honey --config senthil.json --port 2222 --count 0
+# --count 1 is handy for a local test
+```
+
+Canary files:
+
+```sh
+blood run -- canary-init --config senthil.json --name aws-demo --path ./canary.txt
+blood run -- canary-check --config senthil.json
 ```
 
 ## Config
@@ -102,7 +126,9 @@ Important fields:
 - `sources[]`: `file` or `command` collectors.
 - `alerts.channels[]`: alert destinations (`stdout`, `file`, `exec`, `webhook`, `ntfy`, `gotify`).
 - `policy`: allow/suppress IPs and suppress rules.
-- `ai`: optional advisor hook (`command` or `local_http` localhost-only).
+- `ai`: optional advisor hook (`command` or `local_http` localhost-only). `model` is used by `local_http` (Ollama-style `/api/generate`; defaults to `llama3` if empty).
+- `honeyports[]`: `name`, `port`, `banner` for the observe-only listener. Use high ports; run one `honey --port` process per configured port.
+- `alerts.dedup_window_seconds`: alert dedup window and SSH failure burst window in seconds.
 
 Minimal example (matches current strict JSON schema):
 
@@ -130,7 +156,7 @@ Minimal example (matches current strict JSON schema):
       }
     ]
   },
-  "ai": { "enabled": false, "mode": "command", "command": "", "prompt_file": "", "http_url": "" },
+  "ai": { "enabled": false, "mode": "command", "command": "", "prompt_file": "", "http_url": "", "model": "" },
   "honeyports": [],
   "policy": { "allow_ips": ["127.0.0.1","::1"], "suppress_ips": [], "suppress_rules": [] }
 }
@@ -186,13 +212,27 @@ This keeps provider credentials and TLS outside the Blood binary.
 - No built-in TLS transport (by design in v1).
 - Command sources are deduped by seen line fingerprint (bounded local history).
 - Local file sources track byte offsets and reset on log rotation.
+- Honeyport listener handles one port per process and records source IP/port/name only (no payload capture).
+- Canary checks detect modified or missing files, not reads (access-time based detection is unreliable on Linux).
+- No central fleet relay yet; `export` only writes a local bundle.
 - Blood is pre-alpha; pin toolchain and expect breaking changes.
 
 ## Next steps
 
-- Add real honeyport listener (high-port, observe-only).
-- Add canary token/file watcher.
 - Add nginx/sudo/nftables parsers.
-- Add stronger sliding time windows and per-rule tuning.
-- Add fleet relay/central view (observe-only).
-- Add systemd unit and `senthil init`.
+- Add per-rule scoring/window tuning.
+- Add central fleet relay/UI (current `export` is only the first step).
+- Add `senthil init`.
+- Capture honeyport payload bytes (currently records source IP/port/name only).
+
+
+## Deployment notes
+
+Example systemd units are in `deploy/senthil.service` and `deploy/senthil-honey.service`. Adjust binary/config paths first.
+
+- Run as a dedicated unprivileged user (`senthil`).
+- Give read-only access to only the logs you need.
+- Keep honeyports on high ports (above 1024); privileged low ports need extra setup and are out of scope.
+- Honeyport binds `0.0.0.0:<port>`. Run it only on ports that are genuinely unused. It sends one banner and closes the connection; it does not read payload or execute anything.
+- `run-loop` writes `heartbeat.json` each tick; watch that file (or this process) externally.
+- Senthil never blocks or changes firewall rules.

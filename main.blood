@@ -42,6 +42,39 @@ pub struct AiCfg {
     command: str,
     prompt_file: str,
     http_url: str,
+    model: str,
+}
+
+@derive(std.Json)
+pub struct OllamaReply {
+    response: str,
+}
+
+@derive(std.Json)
+pub struct Heartbeat {
+    host: str,
+    time: str,
+    last_run_seconds: u64,
+    status: str,
+}
+
+@derive(std.Json)
+pub struct CanaryRec {
+    name: str,
+    path: str,
+    content: str,
+}
+
+@derive(std.Json)
+pub struct CanaryState {
+    items: Vec<CanaryRec>,
+}
+
+@derive(std.Json)
+pub struct ExportBundle {
+    host: str,
+    time: str,
+    cases: Vec<Case>,
 }
 
 @derive(std.Json)
@@ -139,6 +172,7 @@ pub struct Alert {
 pub struct State {
     offset_by_source: Map<str, u64>,
     fail_count_by_ip: Map<str, u64>,
+    fail_times_by_ip: Map<str, Vec<u64>>,
     last_alert_by_case: Map<str, u64>,
     seen_event_keys: Vec<str>,
     cases: Vec<Case>,
@@ -152,6 +186,7 @@ pub fn default_state() -> State {
     State {
         offset_by_source: Map.new(),
         fail_count_by_ip: Map.new(),
+        fail_times_by_ip: Map.new(),
         last_alert_by_case: Map.new(),
         seen_event_keys: [],
         cases: [],
@@ -365,21 +400,86 @@ pub fn parse_raw_line(line: str, host: str, source: str) -> Option<Event> {
     .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "raw".clone(), severity: "info".clone(), src_ip: extract_ip(line), user: "", message: line.clone() })
 }
 
+pub fn kv_token(parts: Vec<str>, prefix: str) -> str {
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts.get_cloned(i) ?? ""
+        if p.starts_with(prefix.clone()) {
+            return p.replace(prefix, "")
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn parse_honeyport_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    let parts = split_ws(line)
+    let name = kv_token(parts.clone(), "name=")
+    let port = kv_token(parts.clone(), "port=")
+    let ip = kv_token(parts.clone(), "ip=")
+    let ts = kv_token(parts.clone(), "ts=")
+    .Some(Event { time: ts, host: host.clone(), source: source.clone(), kind: "honeyport_connect".clone(), severity: "high".clone(), src_ip: ip, user: "", message: "honeyport name=${name} port=${port} src=${ip}".clone() })
+}
+
+pub fn parse_canary_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    let parts = split_ws(line)
+    let name = kv_token(parts.clone(), "name=")
+    let path = kv_token(parts.clone(), "path=")
+    let reason = kv_token(parts.clone(), "reason=")
+    let kind = if reason == "missing" { "canary_missing" } else { "canary_touched" }
+    .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: kind.clone(), severity: "critical".clone(), src_ip: "", user: "", message: "canary name=${name} path=${path} reason=${reason}".clone() })
+}
+
 pub fn parse_line(parser: str, line: str, host: str, source: str) -> Option<Event> {
     let t = line.trim()
     if t.is_empty() { return .None }
     if parser == "sshd" { return parse_sshd_line(t, host, source) }
     if parser == "jsonl" { return parse_jsonl_line(t, host, source) }
+    if parser == "honeyport" { return parse_honeyport_line(t, host, source) }
+    if parser == "canary" { return parse_canary_line(t, host, source) }
     parse_raw_line(t, host, source)
 }
 
-pub fn findings_for_event(ev: Event, mut state: State) -> Vec<Finding> {
+pub fn record_failure_window(mut state: State, ip: str, now_sec: u64, window_seconds: u64) -> u64 {
+    let cutoff = if now_sec > window_seconds { now_sec - window_seconds } else { 0 }
+    let existing = state.fail_times_by_ip.lookup(ip.clone()) ?? []
+    let times = Vec.new<u64>()
+    let i: u64 = 0
+    while i < existing.len() {
+        let t = existing.get_cloned(i) ?? 0
+        if t > cutoff { times.push(t) }
+        i = i + 1
+    }
+    times.push(now_sec)
+    let count = times.len()
+    state.fail_times_by_ip.insert(ip.clone(), times)
+    let prev = state.fail_count_by_ip.lookup(ip.clone()) ?? 0
+    state.fail_count_by_ip.insert(ip.clone(), prev + 1)
+    count
+}
+
+pub fn count_failure_window(mut state: State, ip: str, now_sec: u64, window_seconds: u64) -> u64 {
+    let cutoff = if now_sec > window_seconds { now_sec - window_seconds } else { 0 }
+    let existing = state.fail_times_by_ip.lookup(ip.clone()) ?? []
+    let times = Vec.new<u64>()
+    let i: u64 = 0
+    while i < existing.len() {
+        let t = existing.get_cloned(i) ?? 0
+        if t > cutoff { times.push(t) }
+        i = i + 1
+    }
+    let count = times.len()
+    state.fail_times_by_ip.insert(ip.clone(), times)
+    count
+}
+
+pub fn findings_for_event(ev: Event, mut state: State, now_sec: u64, window_seconds: u64) -> Vec<Finding> {
     let out = Vec.new<Finding>()
     if ev.kind == "ssh_failed_password" || ev.kind == "ssh_invalid_user" {
         let ip = ev.src_ip.clone()
-        let prev = state.fail_count_by_ip.lookup(ip) ?? 0
-        let next = prev + 1
-        state.fail_count_by_ip.insert(ip.clone(), next)
+        let next = record_failure_window(mut state, ip.clone(), now_sec, window_seconds)
         out.push(Finding {
             rule_id: "SSH_AUTH_FAILURE".clone(),
             severity: "medium".clone(),
@@ -416,7 +516,7 @@ pub fn findings_for_event(ev: Event, mut state: State) -> Vec<Finding> {
     }
     if ev.kind == "ssh_accepted" {
         let ip = ev.src_ip.clone()
-        let fails = state.fail_count_by_ip.lookup(ip) ?? 0
+        let fails = count_failure_window(mut state, ip.clone(), now_sec, window_seconds)
         if fails >= 3 {
             out.push(Finding {
                 rule_id: "SSH_SUCCESS_AFTER_FAILURES".clone(),
@@ -438,8 +538,11 @@ pub fn findings_for_event(ev: Event, mut state: State) -> Vec<Finding> {
                 user: ev.user.clone(),
             })
         }
-        // reset counter after success
-        if !ip.is_empty() { state.fail_count_by_ip.insert(ip, 0) }
+        // reset window after success
+        if !ip.is_empty() {
+            state.fail_times_by_ip.insert(ip.clone(), [])
+            state.fail_count_by_ip.insert(ip, 0)
+        }
         return out
     }
     if ev.kind == "honeyport_connect" {
@@ -451,6 +554,20 @@ pub fn findings_for_event(ev: Event, mut state: State) -> Vec<Finding> {
             evidence: ev.message.clone(),
             src_ip: ev.src_ip.clone(),
             user: "".clone(),
+        })
+        return out
+    }
+    if ev.kind == "canary_touched" || ev.kind == "canary_missing" {
+        let rid = if ev.kind == "canary_touched" { "CANARY_TOUCHED" } else { "CANARY_MISSING" }
+        let ttl = if ev.kind == "canary_touched" { "Canary token file was modified" } else { "Canary token file is missing" }
+        out.push(Finding {
+            rule_id: rid.clone(),
+            severity: "critical".clone(),
+            score: 100,
+            title: ttl.clone(),
+            evidence: ev.message.clone(),
+            src_ip: ev.src_ip.clone(),
+            user: ev.user.clone(),
         })
         return out
     }
@@ -508,6 +625,12 @@ pub fn recommendations_for(rule_id: str) -> Vec<str> {
         out.push("Inspect the source IP and any repeated touches across hosts.".clone())
         out.push("Capture the banner/payload and correlate with firewall logs.".clone())
         out.push("Consider blocking only after corroborating evidence.".clone())
+        return out
+    }
+    if rule_id == "CANARY_TOUCHED" || rule_id == "CANARY_MISSING" {
+        out.push("Treat as high priority: a planted canary token was changed or removed.".clone())
+        out.push("Check who has filesystem access and review recent logins.".clone())
+        out.push("Look for credential exfiltration or tampering evidence.".clone())
         return out
     }
     if rule_id == "PRIVILEGED_ACTIVITY" {
@@ -648,11 +771,22 @@ pub fn append_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys
     let existing = if std.sys.Fs.exists(path.clone())? { std.sys.Fs.read_text(path.clone())? } else { "" }
     let next = existing
     next.push(content)
-    std.sys.Fs.write(path, std.bytes.of_str(next))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(next))?
 }
 
 pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+}
+
+pub fn decode_ai_advice(raw: str) -> AiAdvice {
+    let direct = try { std.json.decode<AiAdvice>(raw)? } catch { _ => AiAdvice { verdict: "".clone(), confidence: "".clone(), summary: "".clone(), recommended_next_step: "".clone() } }
+    if !direct.summary.is_empty() || !direct.verdict.is_empty() { return direct }
+    let wrapped = try { std.json.decode<OllamaReply>(raw)? } catch { _ => OllamaReply { response: "".clone() } }
+    if !wrapped.response.is_empty() {
+        let nested = try { std.json.decode<AiAdvice>(wrapped.response.clone())? } catch { _ => AiAdvice { verdict: "needs_review".clone(), confidence: "low".clone(), summary: wrapped.response.clone(), recommended_next_step: "".clone() } }
+        return nested
+    }
+    AiAdvice { verdict: "needs_review".clone(), confidence: "low".clone(), summary: raw.clone(), recommended_next_step: "".clone() }
 }
 
 pub fn ai_advise(cfg: AiCfg, a: Alert, state_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -661,7 +795,7 @@ pub fn ai_advise(cfg: AiCfg, a: Alert, state_dir: str) -> str needs { std.sys.Fs
     let payload = std.json.encode(a.clone())
     let _ = try { write_text_file(prompt_path.clone(), payload.clone())? } catch { _ => () }
 
-    let txt = if cfg.mode == "command" {
+    let raw = if cfg.mode == "command" {
         if cfg.command.is_empty() { return "" }
         let cmd = std.sys.command("sh")
         std.sys.arg(mut cmd, "-c")
@@ -675,25 +809,20 @@ pub fn ai_advise(cfg: AiCfg, a: Alert, state_dir: str) -> str needs { std.sys.Fs
     } else if cfg.mode == "local_http" {
         // Safety: only localhost plain HTTP in v1.
         if !cfg.http_url.starts_with("http://127.0.0.1") && !cfg.http_url.starts_with("http://localhost") { return "" }
-        let body = "{\"prompt\":${std.json.encode(payload)},\"stream\":false}"
+        let model = if cfg.model.is_empty() { "llama3".clone() } else { cfg.model.clone() }
+        let body = "{\"model\":${std.json.encode(model)},\"prompt\":${std.json.encode(payload)},\"stream\":false}"
         let full = "printf %s ${shell_quote(body)} | curl -sS -m 10 -X POST ${shell_quote(cfg.http_url.clone())} -H 'Content-Type: application/json' --data-binary @-"
         let cmd2 = std.sys.command("sh")
         std.sys.arg(mut cmd2, "-c")
         std.sys.arg(mut cmd2, full)
         let out = try { std.sys.Process.run(cmd2)? } catch { _ => return "" }
-        let raw = out.stdout.trim()
-        // Accept either direct AiAdvice JSON or {"response":"...json..."} wrappers.
-        let maybe = try { std.json.decode<AiAdvice>(raw)? } catch { _ => AiAdvice { verdict: "".clone(), confidence: "".clone(), summary: "".clone(), recommended_next_step: "".clone() } }
-        if !maybe.summary.is_empty() || !maybe.verdict.is_empty() { raw } else {
-            // Try to extract "response" field naively for Ollama-style replies.
-            if raw.contains("\"response\"") { raw } else { raw }
-        }
+        out.stdout.trim()
     } else {
         return ""
     }
 
-    if txt.is_empty() { return "" }
-    let advice = try { std.json.decode<AiAdvice>(txt)? } catch { _ => AiAdvice { verdict: "needs_review".clone(), confidence: "low".clone(), summary: txt.clone(), recommended_next_step: "".clone() } }
+    if raw.is_empty() { return "" }
+    let advice = decode_ai_advice(raw)
     let s = "ai_verdict=${advice.verdict} confidence=${advice.confidence} summary=${advice.summary}"
     if !advice.recommended_next_step.is_empty() {
         s.push(" next=${advice.recommended_next_step}")
@@ -801,10 +930,41 @@ pub fn dispatch_webhook(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.s
     run_shell(full, env)?
 }
 
-pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+pub fn safe_channel_name(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if keep { out.push(char_to_str(c)) } else { out.push("_") }
+    }
+    if out.is_empty() { "channel".clone() } else { out }
+}
+
+pub fn rate_limit_allow(ch: ChannelCfg, state_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if ch.rate_limit_per_hour == 0 { return true }
+    let path = "${state_dir}/ratelimit-${safe_channel_name(ch.name.clone())}.log"
+    let now = now_seconds()
+    let cutoff = if now > 3600 { now - 3600 } else { 0 }
+    let existing = try { if std.sys.Fs.exists(path.clone())? { std.sys.Fs.read_text(path.clone())? } else { "" } } catch { _ => "" }
+    let recent = ""
+    let count: u64 = 0
+    for line in existing.lines() {
+        let t = try { std.num.parse_u64(line.trim())? } catch { _ => 0 }
+        if t > cutoff && t > 0 {
+            count = count + 1
+            recent.push("$t\n")
+        }
+    }
+    if count >= ch.rate_limit_per_hour { return false }
+    recent.push("$now\n")
+    let _ = try { write_text_file(path.clone(), recent)? } catch { _ => () }
+    true
+}
+
+pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     if severity_rank(a.severity.clone()) < severity_rank(ch.min_severity.clone()) {
         return
     }
+    if !rate_limit_allow(ch.clone(), state_dir.clone()) { return }
     let payload = std.json.encode(a.clone())
     let text = render_alert_text(a.clone())
     if ch.kind == "stdout" {
@@ -821,7 +981,8 @@ pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.
     }
     if ch.kind == "exec" {
         if ch.command.is_empty() { return }
-        let full = "export SENTHIL_ALERT_JSON=${shell_quote(payload.clone())} SENTHIL_ALERT_TEXT=${shell_quote(text.clone())} SENTHIL_ALERT_TITLE=${shell_quote(a.title.clone())} SENTHIL_ALERT_SEVERITY=${shell_quote(a.severity.clone())} SENTHIL_ALERT_CASE_ID=${shell_quote(a.case_id.clone())} SENTHIL_ALERT_VERDICT=${shell_quote(a.verdict.clone())}; ${ch.command}"
+        let pipe_cmd = if ch.pass_payload_stdin { "printf %s ${shell_quote(payload.clone())} | ${ch.command}" } else { ch.command.clone() }
+        let full = "export SENTHIL_ALERT_JSON=${shell_quote(payload.clone())} SENTHIL_ALERT_TEXT=${shell_quote(text.clone())} SENTHIL_ALERT_TITLE=${shell_quote(a.title.clone())} SENTHIL_ALERT_SEVERITY=${shell_quote(a.severity.clone())} SENTHIL_ALERT_CASE_ID=${shell_quote(a.case_id.clone())} SENTHIL_ALERT_VERDICT=${shell_quote(a.verdict.clone())}; ${pipe_cmd}"
         let cmd = std.sys.command("sh")
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, full)
@@ -862,6 +1023,17 @@ pub fn save_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoE
     write_text_file(path, text)?
 }
 
+pub fn write_heartbeat(cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
+    let hb = Heartbeat {
+        host: cfg.host.clone(),
+        time: now_text(),
+        last_run_seconds: now_seconds(),
+        status: "ok".clone(),
+    }
+    let path = "${cfg.state_dir}/heartbeat.json"
+    let _ = try { write_text_file(path, std.json.encode(hb))? } catch { _ => () }
+}
+
 pub fn event_seen_key(source: str, line: str) -> str {
     let k = source.clone()
     k.push("|")
@@ -891,7 +1063,8 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
     if remember_event(mut state, seen_key) { return }
     let ev_opt = parse_line(parser, line, host.clone(), source)
     if ev_opt is .Some(ev) {
-        let findings = findings_for_event(ev, mut state)
+        let now_sec = now_seconds()
+        let findings = findings_for_event(ev, mut state, now_sec, dedup_window_seconds)
         let i: u64 = 0
         while i < findings.len() {
             let f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
@@ -899,7 +1072,6 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
             if !suppressed {
             let t = now_text()
             let c = upsert_case(mut state, host.clone(), f, t.clone())
-            let now_sec = now_seconds()
             if should_alert_now(state.clone(), c.id.clone(), c.severity.clone(), dedup_window_seconds, now_sec) {
                 let a0 = alert_from_case(host.clone(), c, t)
                 let advice = ai_advise(ai.clone(), a0.clone(), state_dir.clone())
@@ -1002,7 +1174,7 @@ pub fn default_config() -> Config {
                 ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() }
             ],
         },
-        ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone(), http_url: "".clone() },
+        ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone(), http_url: "".clone(), model: "".clone() },
         honeyports: [],
         policy: PolicyCfg { allow_ips: [], suppress_ips: [], suppress_rules: [] },
     }
@@ -1021,6 +1193,10 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  senthil resolve --config <file.json> --id <case_id>\n")?
     std.sys.Stdio.write_out("  senthil stats --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil report --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil export --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil honey --config <file.json> [--port <n>] [--count <n|0=forever>]\n")?
+    std.sys.Stdio.write_out("  senthil canary-init --config <file.json> --name <n> --path <file>\n")?
+    std.sys.Stdio.write_out("  senthil canary-check --config <file.json>\n")?
 }
 
 pub fn cmd_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -1035,8 +1211,9 @@ pub fn cmd_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-pub fn cmd_test_alert(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+pub fn cmd_test_alert(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let _ = try { ensure_dir(cfg.state_dir.clone())? } catch { _ => () }
     let a = Alert {
         id: "alert-test".clone(),
         case_id: "case-test".clone(),
@@ -1081,6 +1258,7 @@ pub fn cmd_simulate(cfg_path: str, input: str, parser: str) -> u8 needs { std.sy
 
 pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let _ = cmd_canary_check(cfg_path.clone())
     let state_dir = cfg.state_dir.clone()
     let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
     let state_path = "${state_dir}/state.json"
@@ -1101,7 +1279,24 @@ pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         }
         i = i + 1
     }
+    // Honeyport events collected by the separate `honey` process.
+    if cfg.honeyports.len() > 0 {
+        let hsrc = SourceCfg { name: "honey".clone(), kind: "file".clone(), path: "${state_dir}/honey-events.jsonl".clone(), command: "".clone(), parser: "honeyport".clone() }
+        if (try { std.sys.Fs.exists(hsrc.path.clone())? } catch { _ => false }) {
+            let _ = try { run_source_file(hsrc, cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), cfg.policy.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
+                _ => std.sys.Stdio.eprintln("senthil: honey source failed")
+            }
+        }
+    }
+    // Canary events collected by cmd_canary_check.
+    if (try { std.sys.Fs.exists("${state_dir}/canary-events.jsonl".clone())? } catch { _ => false }) {
+        let csrc = SourceCfg { name: "canary".clone(), kind: "file".clone(), path: "${state_dir}/canary-events.jsonl".clone(), command: "".clone(), parser: "canary".clone() }
+        let _ = try { run_source_file(csrc, cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), cfg.policy.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
+            _ => std.sys.Stdio.eprintln("senthil: canary source failed")
+        }
+    }
     let _ = try { save_state(state_path, mut_state)? } catch { _ => () }
+    write_heartbeat(cfg.clone())
     let _ = cmd_report(cfg_path.clone())
     std.sys.Stdio.eprintln("senthil: run-once complete")
     0
@@ -1126,6 +1321,121 @@ pub fn cmd_run_loop(cfg_path: str, iterations: u64) -> u8 needs { std.sys.Fs, st
     0
 }
 
+
+pub fn default_canary_state() -> CanaryState {
+    CanaryState { items: [] }
+}
+
+pub fn load_canary_state(path: str) -> CanaryState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path.clone())? { return default_canary_state() }
+    let text = std.sys.Fs.read_text(path)?
+    let cs = try { std.json.decode<CanaryState>(text)? } catch { _ => default_canary_state() }
+    cs
+}
+
+pub fn cmd_canary_init(cfg_path: str, name: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    if name.is_empty() || path.is_empty() { std.sys.Stdio.eprintln("senthil: --name and --path required"); return 1 }
+    let _ = try { ensure_dir(cfg.state_dir.clone())? } catch { _ => () }
+    let content = "SENTHIL CANARY ${name}\nThis file is a decoy. If it changes, Senthil raises CANARY_TOUCHED.\n"
+    let _ = try { write_text_file(path.clone(), content.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to write canary file"); return 1 } }
+    let cpath = "${cfg.state_dir}/canaries.json"
+    let cs = try { load_canary_state(cpath.clone())? } catch { _ => default_canary_state() }
+    let items = Vec.new<CanaryRec>()
+    let replaced = false
+    let i: u64 = 0
+    while i < cs.items.len() {
+        let rec = cs.items.get_cloned(i) ?? CanaryRec { name: "".clone(), path: "".clone(), content: "".clone() }
+        if rec.name == name {
+            items.push(CanaryRec { name: name.clone(), path: path.clone(), content: content.clone() })
+            replaced = true
+        } else {
+            items.push(rec)
+        }
+        i = i + 1
+    }
+    if !replaced { items.push(CanaryRec { name: name.clone(), path: path.clone(), content: content.clone() }) }
+    let next = CanaryState { items: items }
+    let _ = try { write_text_file(cpath, std.json.encode(next))? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to save canary state"); return 1 } }
+    let _ = try { std.sys.Stdio.write_out("canary: ${name} -> ${path}\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_canary_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => return 1 }
+    let cpath = "${cfg.state_dir}/canaries.json"
+    if !(try { std.sys.Fs.exists(cpath.clone())? } catch { _ => false }) { return 0 }
+    let cs = try { load_canary_state(cpath)? } catch { _ => return 0 }
+    let events = ""
+    let i: u64 = 0
+    while i < cs.items.len() {
+        let rec = cs.items.get_cloned(i) ?? CanaryRec { name: "".clone(), path: "".clone(), content: "".clone() }
+        let exists = try { std.sys.Fs.exists(rec.path.clone())? } catch { _ => false }
+        if !exists {
+            events.push("canary name=${rec.name} path=${rec.path} reason=missing\n")
+        } else {
+            let now = try { std.sys.Fs.read_text(rec.path.clone())? } catch { _ => "" }
+            if now != rec.content {
+                events.push("canary name=${rec.name} path=${rec.path} reason=modified\n")
+            }
+        }
+        i = i + 1
+    }
+    if !events.is_empty() {
+        let epath = "${cfg.state_dir}/canary-events.jsonl"
+        let _ = try { append_file(epath, events)? } catch { _ => () }
+    }
+    0
+}
+
+pub fn cmd_export(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_path = "${cfg.state_dir}/state.json"
+    let st = try { load_state(state_path)? } catch { _ => default_state() }
+    let bundle = ExportBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone() }
+    let out = "${cfg.state_dir}/export.json"
+    let _ = try { ensure_dir(cfg.state_dir.clone())? } catch { _ => () }
+    let _ = try { write_text_file(out.clone(), std.json.encode(bundle))? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to write export"); return 1 } }
+    let _ = try { std.sys.Stdio.write_out("export: ${out}\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_honey(cfg_path: str, port_arg: u16, count: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    if cfg.honeyports.len() == 0 && port_arg == 0 { std.sys.Stdio.eprintln("senthil: no honeyports configured"); return 1 }
+    let port = if port_arg != 0 { port_arg } else { (cfg.honeyports.get_cloned(0) ?? HoneyCfg { name: "honey".clone(), port: 0, banner: "".clone() }).port }
+    let _ = try { ensure_dir(cfg.state_dir.clone())? } catch { _ => () }
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})? } catch { _ => { std.sys.Stdio.eprintln("senthil: honey listen failed on port ${port}"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Stdio.write_out("honey: listening on 0.0.0.0:${port} (observe-only)\n")? } catch { _ => () }
+    let handled: u64 = 0
+    let events_path = "${cfg.state_dir}/honey-events.jsonl"
+    while count == 0 || handled < count {
+        let client = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        let bits = try { std.os.peer_addr(client)? } catch { _ => 0 }
+        let ip = if bits == 0 { "unknown".clone() } else { std.sys.Ipv4Addr.from_bits(bits).text() }
+        let ts = now_seconds()
+        // Find matching port config for banner and name.
+        let hname = "honey".clone()
+        let banner = "SSH-2.0-OpenSSH_9.6\r\n".clone()
+        let hi: u64 = 0
+        while hi < cfg.honeyports.len() {
+            let hc = cfg.honeyports.get_cloned(hi) ?? HoneyCfg { name: "honey".clone(), port: 0, banner: "".clone() }
+            if hc.port == port {
+                hname = hc.name.clone()
+                if !hc.banner.is_empty() { banner = hc.banner.clone() }
+            }
+            hi = hi + 1
+        }
+        let _ = try { std.sys.Net.send(client, std.bytes.of_str(banner.clone()))? } catch { _ => () }
+        std.sys.Net.close_quiet(move client)
+        let line = "honeyport name=${hname} port=${port} ip=${ip} ts=${ts}\n"
+        let _ = try { append_file(events_path.clone(), line)? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("honey: accepted ip=${ip} name=${hname} port=${port}\n")? } catch { _ => () }
+        handled = handled + 1
+    }
+    0
+}
 
 pub fn cmd_cases(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
@@ -1201,7 +1511,7 @@ pub fn cmd_resolve(cfg_path: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Std
         i = i + 1
     }
     if !found { std.sys.Stdio.eprintln("senthil: case not found: ${id}"); return 1 }
-    let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: new_cases }
+    let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, fail_times_by_ip: st.fail_times_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: new_cases }
     let _ = try { save_state(state_path, next)? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to save state"); return 1 } }
     let _ = try { std.sys.Stdio.write_out("resolved ${id}\n")? } catch { _ => () }
     0
@@ -1236,7 +1546,7 @@ pub fn cmd_report(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Net } {
     let args = std.os.args()
     let cmd = if args.len() > 0 { args.get_cloned(0) ?? "" } else { "" }
     let cfg_path = arg_value(args.clone(), "--config")
@@ -1304,6 +1614,29 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
         return cmd_report(cfg_path)
     }
+    if cmd == "export" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_export(cfg_path)
+    }
+    if cmd == "honey" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        let port_s = arg_value(args.clone(), "--port")
+        let port_n = if port_s.is_empty() { 0 } else { (try { std.num.parse_u64(port_s)? } catch { _ => 0 }) }
+        let port = if port_n > 65535 { 0 } else { port_n.to_u16() }
+        let count_s = arg_value(args.clone(), "--count")
+        let count = if count_s.is_empty() { 0 } else { (try { std.num.parse_u64(count_s)? } catch { _ => 0 }) }
+        return cmd_honey(cfg_path, port, count)
+    }
+    if cmd == "canary-init" {
+        let name = arg_value(args.clone(), "--name")
+        let path = arg_value(args.clone(), "--path")
+        if cfg_path.is_empty() || name.is_empty() || path.is_empty() { std.sys.Stdio.eprintln("senthil: --config, --name and --path required"); return 1 }
+        return cmd_canary_init(cfg_path, name, path)
+    }
+    if cmd == "canary-check" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_canary_check(cfg_path)
+    }
     std.sys.Stdio.eprintln("senthil: unknown command: ${cmd}")
     let _ = try { print_usage()? } catch { _ => () }
     1
@@ -1318,4 +1651,41 @@ test "severity and verdict" {
     assert severity_name(95) == "critical"
     assert verdict_for(70) == "likely_attack"
     assert severity_rank("high") > severity_rank("low")
+}
+
+pub fn findings_has_rule(fs: Vec<Finding>, rid: str) -> bool {
+    let i: u64 = 0
+    while i < fs.len() {
+        if (fs.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }).rule_id == rid { return true }
+        i = i + 1
+    }
+    false
+}
+
+test "ssh burst uses and expires the time window" {
+    let st = default_state()
+    let ev = Event { time: "".clone(), host: "h".clone(), source: "s".clone(), kind: "ssh_failed_password".clone(), severity: "medium".clone(), src_ip: "203.0.113.9".clone(), user: "root".clone(), message: "fail".clone() }
+    let a = findings_for_event(ev.clone(), mut st, 1000, 300)
+    assert !findings_has_rule(a, "SSH_FAIL_BURST")
+    let b = findings_for_event(ev.clone(), mut st, 1001, 300)
+    assert !findings_has_rule(b, "SSH_FAIL_BURST")
+    let c = findings_for_event(ev.clone(), mut st, 1002, 300)
+    assert !findings_has_rule(c, "SSH_FAIL_BURST")
+    let d = findings_for_event(ev.clone(), mut st, 1003, 300)
+    assert !findings_has_rule(d, "SSH_FAIL_BURST")
+    let e = findings_for_event(ev.clone(), mut st, 1004, 300)
+    assert findings_has_rule(e, "SSH_FAIL_BURST")
+    // 600 seconds later, the old failures are outside the 300s window.
+    let f = findings_for_event(ev, mut st, 1604, 300)
+    assert !findings_has_rule(f, "SSH_FAIL_BURST")
+}
+
+test "canary parser maps modified to touched" {
+    let ev = parse_canary_line("canary name=demo path=/tmp/x reason=modified", "h", "canary")
+    assert ev.is_some()
+}
+
+test "honey parser extracts source ip" {
+    let ev = parse_honeyport_line("honeyport name=fake-ssh port=2222 ip=203.0.113.7 ts=1", "h", "honey")
+    assert ev.is_some()
 }

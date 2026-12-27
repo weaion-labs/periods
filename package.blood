@@ -2,4 +2,5 @@ Package {
     name: "senthil"
     version: "0.1.0"
     entry: "senthil.main"
+    ffi: Ffi {}
 }
