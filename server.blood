@@ -1,0 +1,830 @@
+namespace periods
+
+// The dashboard's HTTP server: a small, strict HTTP/1.1 reader, login sessions, the JSON API the
+// web app uses, live events, the static files and the decoy pages.
+
+pub const MAX_HEAD: u64 = 16384
+pub const MAX_STREAMS: u64 = 16
+pub const WORKERS: u64 = 40
+pub const COOKIE: str = "periods_session"
+
+pub struct Req {
+    method: str = "GET",
+    path: str = "/",
+    query: str = "",
+    headers: Map<str, str> = Map.new(),
+    body: str = "",
+    ip: str = "",
+}
+
+pub struct Resp {
+    code: u64 = 200,
+    ctype: str = "application/json; charset=utf-8",
+    text: str = "",
+    raw: Vec<u8> = [],
+    extra: str = "",
+    cache: str = "no-store",
+    zipped: bool = false,
+}
+
+pub fn Req.head(r: Req, name: str) -> str { r.headers.lookup(name) ?? "" }
+
+pub fn ok_json(text: str) -> Resp { Resp { text: text.clone() } }
+pub fn err_json(code: u64, msg: str) -> Resp { Resp { code: code, text: "{\"error\":${js(msg)}}" } }
+
+pub fn reason(code: u64) -> str {
+    match code {
+        200 => "OK", 201 => "Created", 204 => "No Content", 302 => "Found", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", 415 => "Unsupported Media Type",
+        422 => "Unprocessable Content", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Error",
+    }
+}
+
+// ---------- reading and writing ----------
+
+/// Parses a request head. Anything ambiguous about where the body ends is refused.
+pub fn parse_head(head: str) -> Req fails { Oops } {
+    let r = Req {}
+    let first = true
+    for raw in head.split("\r\n") {
+        if first {
+            first = false
+            let p = raw.split(" ")
+            if p.len() != 3 || !p[2].starts_with("HTTP/1.") || !p[1].starts_with("/") || has_ctl(p[1]) { fail Oops { msg: "bad request line" } }
+            r.method = p[0].clone()
+            r.path = path_only(p[1])
+            if find_opt(p[1], "?") is .Some(i) { r.query = p[1][(i + 1)..p[1].len()].clone() }
+            continue
+        }
+        if raw.is_empty() { continue }
+        let i = find_opt(raw, ":") ?? fail Oops { msg: "bad header" }
+        let k = ascii_lower(raw[0..i].clone())
+        let v = raw[(i + 1)..raw.len()].trim()
+        if !header_name_ok(k) || has_ctl(v) { fail Oops { msg: "bad header" } }
+        if k == "transfer-encoding" { fail Oops { msg: "chunked bodies are not supported" } }
+        if r.headers.contains(k) && (k == "content-length" || k == "host" || k == "origin") { fail Oops { msg: "repeated header" } }
+        // A client may send its own X-Forwarded-For; the proxy's value is the last one.
+        r.headers.insert(k.clone(), if k == "cookie" && r.headers.contains(k) { "${r.headers.lookup(k) ?? ""}; ${v}" } else { v })
+    }
+    if first { fail Oops { msg: "empty request" } }
+    r
+}
+
+pub fn body_limit(r: Req) -> u64 { if r.path.starts_with("/api/v1/config/") { 600000 } else { 70000 } }
+
+pub fn read_request(fd: std.os.Fd) -> Req needs { Io, std.os.Libc } fails { Resp } {
+    let buf = std.bytes.Bytes.new()
+    let start = now_ms()
+    let end: u64 = 0
+    let scan: u64 = 0
+    while end == 0 {
+        if buf.len() > MAX_HEAD { fail err_json(431, "headers are too large") }
+        let spent = now_ms() - start
+        if spent > 10000 || !wait_readable(fd, 10000 - spent) { fail err_json(400, "timed out") }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 16384)? } catch { _ => 0 }
+        if n == 0 { fail err_json(400, "closed") }
+        let b = buf.view_of()
+        while scan + 3 < b.len && end == 0 {
+            if b[scan] == 13 && b[scan + 1] == 10 && b[scan + 2] == 13 && b[scan + 3] == 10 { end = scan }
+            scan = scan + 1
+        }
+    }
+    let r = try { parse_head(std.text.from_utf8_lossy(buf.view_of()[0..end]))? } catch { Oops { msg } => fail err_json(400, msg) }
+    let cl = r.head("content-length")
+    let want = if cl.is_empty() { 0 } else { try { std.num.parse_u64(cl)? } catch { _ => fail err_json(400, "bad content-length") } }
+    if want > body_limit(r) { fail err_json(413, "that is too large") }
+    let total = end + 4 + want
+    while buf.len() < total {
+        let spent = now_ms() - start
+        if spent > 20000 || !wait_readable(fd, 20000 - spent) { fail err_json(400, "timed out") }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, std.num.min(total - buf.len(), 65536))? } catch { _ => 0 }
+        if n == 0 { fail err_json(400, "closed") }
+    }
+    r.body = std.text.from_utf8_lossy(buf.view_of()[(end + 4)..total])
+    let bits = try { std.os.peer_addr(fd)? } catch { _ => 0 }
+    let peer = std.sys.Ipv4Addr.from_bits(bits).text()
+    r.ip = client_ip(peer, r.head("x-forwarded-for"))
+    r
+}
+
+/// Only a proxy on this machine may say who the client is.
+pub fn client_ip(peer: str, forwarded: str) -> str {
+    if !peer.starts_with("127.") { return peer.clone() }
+    let p = forwarded.split(",")
+    let last = p[p.len() - 1].trim()
+    if is_ip(last) { last } else { peer.clone() }
+}
+
+/// Writes everything, giving a stalled client at most `ms`.
+pub fn send_all(fd: std.os.Fd, tx: std.bytes.Bytes, ms: u64) -> bool needs { Io, std.os.Libc } {
+    let from: u64 = 0
+    let start = now_ms()
+    while from < tx.len() {
+        if now_ms() - start > ms || !wait_writable(fd, 5000) { return false }
+        let n = try { std.sys.Net.send_from(fd, tx, from)? } catch { _ => return false }
+        from = from + n
+    }
+    true
+}
+
+pub const SAFE_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n"
+
+pub fn respond(fd: std.os.Fd, req: Req, r0: Resp) needs { Io, std.os.Libc } {
+    let r = r0.clone()
+    let plain = r.raw.len() == 0
+    if plain && r.text.len() > 2048 && req.head("accept-encoding").contains("gzip") {
+        r.raw = std.compress.gzip.compress_level(std.bytes.of_str(r.text), 3u8)
+        r.zipped = true
+        plain = false
+    }
+    let n = if plain { r.text.len() } else { r.raw.len() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.code} ${reason(r.code)}\r\nContent-Type: ${r.ctype}\r\nContent-Length: ${n}\r\nConnection: close\r\nCache-Control: ${r.cache}\r\nVary: Accept-Encoding\r\n${if r.zipped { "Content-Encoding: gzip\r\n" } else { "" }}${SAFE_HEADERS}${r.extra}\r\n")
+    if req.method != "HEAD" { if plain { out.push_str(r.text) } else { out.push_bytes(r.raw) } }
+    let _ = send_all(fd, out, 30000)
+}
+
+// ---------- login ----------
+
+pub fn cookie_value(cookie: str, key: str) -> str {
+    for part in cookie.split(";") { let p = part.trim(); if p.starts_with("${key}=") { return p[(key.len() + 1)..p.len()].clone() } }
+    ""
+}
+
+/// Sessions are stored hashed together with the password, so a stolen state file opens nothing
+/// and changing the password signs everyone out.
+pub fn session_key(h: view Hub, token: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${token}|${h.password}"))) }
+
+pub fn same_secret(a: str, b: str) -> bool {
+    let x = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(a)))
+    let y = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(b)))
+    std.crypto.ct_eq(std.bytes.of_str(x), std.bytes.of_str(y))
+}
+
+/// When the request's session ends, or 0 when it has none.
+pub fn session_end(h: view Hub, r: Req, now: u64) -> u64 {
+    let t = cookie_value(r.head("cookie"), COOKIE)
+    if t.len() != 64 { return 0 }
+    let k = session_key(h, t)
+    let end = h.m.with { mut e => e.sessions.lookup(k) ?? 0 }
+    if end > now { end } else { 0 }
+}
+
+/// Ten tries per address and 200 overall in ten minutes.
+pub fn try_password(h: view Hub, ip: str, given: str) -> u64 needs { Io } {
+    let now = now_seconds()
+    let can = h.m.with { mut e => allow(mut e.logins, ip, now, 600, 10) && allow(mut e.logins, "*", now, 600, 200) }
+    if !can { return 429 }
+    if given.len() > 512 || !same_secret(given, h.password) {
+        std.sys.Stdio.eprintln("periods: failed login from ${ip}")
+        return 401
+    }
+    h.m.with { mut e => let _ = e.logins.remove(ip) }
+    200
+}
+
+pub fn signed_in(h: view Hub, r: Req) -> bool needs { Io } {
+    if h.password.is_empty() { return true }
+    if session_end(h, r, now_seconds()) > 0 { return true }
+    let a = r.head("authorization")
+    a.starts_with("Bearer ") && try_password(h, r.ip, a[7..a.len()].clone()) == 200
+}
+
+pub fn save_sessions(h: view Hub) needs { std.sys.Fs } {
+    let text = h.m.with { mut e => std.json.encode(e.sessions) }
+    let _ = save_json("${h.root}/sessions.json", text)
+}
+
+pub fn cookie_line(r: Req, value: str, age: u64) -> str {
+    "Set-Cookie: ${COOKIE}=${value}; Path=/; Max-Age=${age}; HttpOnly; SameSite=Strict${if r.head("x-forwarded-proto") == "https" { "; Secure" } else { "" }}\r\n"
+}
+
+/// A write must come from our own page: matching Origin, and never a cross-site fetch.
+pub fn same_origin(r: Req) -> bool {
+    let site = r.head("sec-fetch-site")
+    if !(site.is_empty() || site == "same-origin" || site == "none") { return false }
+    let o = r.head("origin")
+    if o.is_empty() { return true }
+    let i = find_opt(o, "://") ?? return false
+    !r.head("host").is_empty() && ascii_lower(o[(i + 3)..o.len()].clone()) == ascii_lower(r.head("host"))
+}
+
+/// Without a login, only names that mean this machine are served (stops DNS rebinding).
+pub fn host_ok(h: view Hub, r: Req) -> bool {
+    if !h.password.is_empty() { return true }
+    let n = target_host(r.head("host"))
+    n == "localhost" || n == "::1" || n.starts_with("127.")
+}
+
+// ---------- JSON bodies ----------
+
+/// Re-encodes a JSON value without its nulls, since an absent field means "default" here.
+pub fn no_nulls(n: std.json.DocNode) -> str {
+    let out = ""
+    let first = true
+    if n.is_object() {
+        out.push("{")
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            if f.value.is_null() { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("${js(f.key_str())}:${no_nulls(f.value)}")
+        }
+        out.push("}")
+        return out
+    }
+    if n.is_array() {
+        out.push("[")
+        let i: u64 = 0
+        while i < n.len() { if n.at(i) is .Some(v) { if !first { out.push(",") }; first = false; out.push(no_nulls(v)) }; i = i + 1 }
+        out.push("]")
+        return out
+    }
+    n.encode()
+}
+
+pub fn clean_body(r: Req) -> str fails { Oops } {
+    let d = try { std.json.Doc.parse(if r.body.trim().is_empty() { "{}" } else { r.body.clone() })? } catch { _ => fail Oops { msg: "the request is not valid JSON" } }
+    if !d.root().is_object() { fail Oops { msg: "a JSON object is expected" } }
+    no_nulls(d.root())
+}
+
+pub fn body_monitor(r: Req) -> Monitor fails { Oops } {
+    let text = clean_body(r)?
+    try { std.json.decode<Monitor>(text)? } catch { e => fail Oops { msg: e.format() } }
+}
+
+pub fn body_field(r: Req, name: str) -> str {
+    let d = try { std.json.Doc.parse(r.body)? } catch { _ => return "" }
+    if d.root().get(name) is .Some(n) { return (n.as_str() ?? "").clone() }
+    ""
+}
+
+pub fn body_flag(r: Req, name: str) -> bool {
+    let d = try { std.json.Doc.parse(r.body)? } catch { _ => return false }
+    if d.root().get(name) is .Some(n) { return n.as_bool() ?? false }
+    false
+}
+
+pub fn query_value(q: str, key: str) -> str {
+    for p in q.split("&") { if p.starts_with("${key}=") { return safe_token(p[(key.len() + 1)..p.len()].clone(), 80) } }
+    ""
+}
+
+pub fn query_num(q: str, key: str, fallback: u64, max: u64) -> u64 {
+    let n = parse_u64_safe(query_value(q, key))
+    std.num.min(if n == 0 { fallback } else { n }, max)
+}
+
+// ---------- routes ----------
+
+pub fn route(h: view Hub, r: Req) -> Resp needs { Io, std.os.Libc } {
+    if !host_ok(h, r) { return err_json(403, "unknown host") }
+    let p = r.path.clone()
+    if !p.starts_with("/api/") {
+        if h.cfg.traps.enabled && (p.starts_with(LURE_PATH) || h.cfg.traps.paths.contains(p)) { return decoy(h, r) }
+        if r.method != "GET" && r.method != "HEAD" { return err_json(405, "method not allowed") }
+        if p == "/robots.txt" { return Resp { ctype: "text/plain; charset=utf-8", text: "User-agent: *\nDisallow: ${LURE_PATH}\nDisallow: /\n" } }
+        if p == "/metrics" { return metrics(h, r) }
+        return static_file(h, r)
+    }
+    if !p.starts_with("/api/v1/") { return err_json(404, "not found") }
+    if r.method != "GET" && r.method != "HEAD" {
+        if !same_origin(r) { return err_json(403, "cross-origin request blocked") }
+        if r.method != "DELETE" && !ascii_lower(r.head("content-type")).starts_with("application/json") { return err_json(415, "application/json is required") }
+    }
+    if p == "/api/v1/health" { return ok_json("{\"status\":\"ok\",\"service\":\"periods\",\"timestamp\":\"${iso_ms(now_ns())}\"}") }
+    if p.starts_with("/api/v1/auth/") { return auth_route(h, r, p[13..p.len()].clone()) }
+    let public = fleet_public(h)
+    if public && p == "/api/v1/status" { return public_status(h) }
+    if public && p.starts_with("/api/v1/badges/") { return badge(h, p) }
+    if !signed_in(h, r) { return err_json(401, "login required") }
+    let now = now_seconds()
+    if r.method != "GET" && r.method != "HEAD" {
+        let fine = h.m.with { mut e => allow(mut e.writes, r.ip, now, 60, 120) }
+        if !fine { return err_json(429, "too many changes, wait a minute") }
+        return try { write_route(h, r, p)? } catch { Oops { msg } => err_json(400, msg), Refused { code, msg } => err_json(code, msg) }
+    }
+    read_route(h, r, p)
+}
+
+pub fn fleet_public(h: view Hub) -> bool { h.m.with { mut e => e.fleet.public_status } }
+
+pub fn auth_route(h: view Hub, r: Req, what: str) -> Resp needs { Io } {
+    let locked = !h.password.is_empty()
+    let now = now_seconds()
+    if what == "session" {
+        let end = session_end(h, r, now)
+        return ok_json("{\"auth_required\":${locked},\"password_required\":${locked},\"authenticated\":${!locked || end > 0},\"session_timeout_seconds\":${h.ttl},\"live_config_edit_enabled\":true,\"block_private_targets\":false${if end > 0 { ",\"expires_at\":\"${iso_ms(end.to_i64() * 1000000000)}\"" } else { "" }}}")
+    }
+    if r.method != "POST" { return err_json(405, "method not allowed") }
+    if what == "login" {
+        if !locked { return ok_json("{\"authenticated\":true}") }
+        let given = body_field(r, "password")
+        if given.is_empty() { given = body_field(r, "token").trim() }
+        let code = try_password(h, r.ip, given)
+        if code == 429 { let e = err_json(429, "too many tries; wait ten minutes"); e.extra = "Retry-After: 600\r\n"; return e }
+        if code != 200 { return err_json(401, "wrong password") }
+        let token = rand_hex(32)
+        let k = session_key(h, token)
+        let end = now + h.ttl
+        h.m.with { mut e => if e.sessions.len() > 200 { e.sessions = Map.new() }; e.sessions.insert(k.clone(), end) }
+        save_sessions(h)
+        let out = ok_json("{\"authenticated\":true,\"expires_at\":\"${iso_ms(end.to_i64() * 1000000000)}\"}")
+        out.extra = cookie_line(r, token, h.ttl)
+        return out
+    }
+    if what == "logout" {
+        let t = cookie_value(r.head("cookie"), COOKIE)
+        if !t.is_empty() { let k = session_key(h, t); h.m.with { mut e => let _ = e.sessions.remove(k) }; save_sessions(h) }
+        let out = ok_json("{\"authenticated\":false}")
+        out.extra = cookie_line(r, "", 0)
+        return out
+    }
+    err_json(404, "not found")
+}
+
+pub fn read_route(h: view Hub, r: Req, p: str) -> Resp needs { Io } {
+    let f = fleet_of(h)
+    if p == "/api/v1/overview" { return ok_json(overview_json(h)) }
+    if p == "/api/v1/status" { return public_status(h) }
+    if p.starts_with("/api/v1/badges/") { return badge(h, p) }
+    if p == "/api/v1/monitors" { return ok_json("[${std.text.join(tally(h, f, load_incidents(h.root), false).views, ",")}]") }
+    if p.starts_with("/api/v1/monitors/") {
+        if find_monitor(f, p[17..p.len()].clone()) is .Some(m) { return ok_json(detail_json(h, m, f, query_num(r.query, "history", 120, 500))) }
+        return err_json(404, "no such monitor")
+    }
+    if p == "/api/v1/incidents" {
+        let want = query_value(r.query, "status")
+        let max = query_num(r.query, "limit", 100, 500)
+        let out = Vec.new<Incident>()
+        for i in load_incidents(h.root) { if out.len() < max && (want.is_empty() || want == "all" || i.status == want) { out.push(i.clone()) } }
+        return ok_json(std.json.encode(out))
+    }
+    if p == "/api/v1/alerts" {
+        let all = load_alert_events(h.root)
+        let max = query_num(r.query, "limit", 50, 200)
+        return ok_json(std.json.encode(if all.len() > max { all.slice(0, max) } else { all }))
+    }
+    if p == "/api/v1/alerts/providers" {
+        let out = Vec.new<ProviderView>()
+        for x in f.providers { out.push(provider_public(x)) }
+        return ok_json(std.json.encode(out))
+    }
+    if p == "/api/v1/maintenance" { return ok_json(windows_json(f, now_ns())) }
+    if p == "/api/v1/security" { return ok_json(std.json.encode(security_view(h.cfg, now_seconds()))) }
+    if p == "/api/v1/traffic" { return ok_json(std.json.encode(traffic_view(h.cfg, f, query_num(r.query, "days", 7, RETENTION_DAYS), now_ns()))) }
+    if p == "/api/v1/config/yaml" { return Resp { ctype: "application/yaml; charset=utf-8", text: fleet_yaml(f, true), extra: "Content-Disposition: inline; filename=\"monitors.yaml\"\r\nX-Periods-Revision: ${fleet_revision(f)}\r\n" } }
+    if p == "/api/v1/config/state" { return ok_json(config_state(h, f)) }
+    if p == "/api/v1/feed.rss" { return rss(h, f) }
+    err_json(404, "not found")
+}
+
+pub fn config_state(h: view Hub, f: Fleet) -> str needs { std.sys.Fs } {
+    let locked = !h.password.is_empty()
+    "{\"yaml\":${js(fleet_yaml(f, true))},\"revision\":\"${fleet_revision(f)}\",\"editable\":true,\"auth_required\":${locked},\"authenticated\":true,\"block_private_targets\":false,\"storage_type\":\"files\",\"bind_address\":${js(h.bind)},\"revisions\":${std.json.encode(load_revisions(h.root))},\"persisted\":true,\"settings\":{\"title\":${js(f.title)},\"subtitle\":${js(f.subtitle)},\"public_status\":${f.public_status},\"metrics\":${f.metrics}},\"security\":{\"password_enabled\":${locked},\"admin_token_set\":false,\"session_timeout_seconds\":${h.ttl}},\"storage\":{\"type\":\"files\",\"retention_days\":${f.retention_days},\"max_history_per_endpoint\":${f.max_history}}}"
+}
+
+pub fn yaml_lint(h: view Hub, r: Req) -> (LintReport, Fleet) { lint_report(body_field(r, "yaml"), fleet_of(h)) }
+
+pub fn applied(h: view Hub, f: Fleet, rep: LintReport) -> Resp needs { std.sys.Fs } {
+    ok_json("{\"applied\":true,\"revision\":\"${fleet_revision(f)}\",\"yaml\":${js(fleet_yaml(f, true))},\"report\":${std.json.encode(rep)},\"revisions\":${std.json.encode(load_revisions(h.root))}}")
+}
+
+pub fn write_route(h: view Hub, r: Req, p: str) -> Resp needs { Io, std.os.Libc } fails { Oops, Refused } {
+    let rest = p[8..p.len()].clone()
+    let seg = rest.split("/")
+    let a = seg[0].clone()
+    let b = seg.get_cloned(1) ?? ""
+    let c = seg.get_cloned(2) ?? ""
+    let d = seg.get_cloned(3) ?? ""
+    let f = fleet_of(h)
+    let put = r.method == "PUT"
+    let del = r.method == "DELETE"
+    let post = r.method == "POST"
+    if a == "monitors" { return monitors_route(h, r, f, b, c)? }
+    if a == "probe-all" && post {
+        let now = now_ms()
+        let n = h.m.with { mut e =>
+            let k: u64 = 0
+            for m in e.fleet.monitors { if !m.paused { e.next.insert(m.id.clone(), now); k = k + 1 } }
+            k
+        }
+        return ok_json("{\"triggered\":${n}}")
+    }
+    if a == "incidents" {
+        if del && b.is_empty() {
+            let all = query_value(r.query, "status") == "all"
+            return ok_json("{\"cleared\":${clear_incidents(h.root, all, now_ns())},\"status\":\"${if all { "all" } else { "resolved" }}\"}")
+        }
+        if post && c == "resolve" {
+            let got = resolve_incident(h.root, b, now_ns())
+            if got.is_empty() { fail Refused { code: 404, msg: "no such incident" } }
+            emit(h.root, "incident", got, now_ns())
+            return ok_json(got)
+        }
+    }
+    if a == "alerts" && b == "providers" { return providers_route(h, r, f, c, d)? }
+    if a == "maintenance" {
+        let next = f.clone()
+        if post && b.is_empty() {
+            let w = try { std.json.decode<Window>(clean_body(r)?)? } catch { Oops { msg } => fail Oops { msg: msg }, e => fail Oops { msg: e.format() } }
+            w.id = slugify("maint-${w.name}-${rand_hex(3)}")
+            next.windows.push(w.clone())
+            let done = commit(h, f, next, "maintenance added")?
+            for x in done.windows { if x.id == w.id { let y = x.clone(); y.active = window_active(y, now_ns()); return Resp { code: 201, text: std.json.encode(y) } } }
+        }
+        if del && !b.is_empty() {
+            next.windows = []
+            for w in f.windows { if w.id != b { next.windows.push(w.clone()) } }
+            if next.windows.len() == f.windows.len() { fail Refused { code: 404, msg: "no such maintenance window" } }
+            let _ = commit(h, f, next, "maintenance removed")?
+            return ok_json("{\"deleted\":${js(b)}}")
+        }
+    }
+    if a == "security" && post {
+        if b == "resolve-all" { return ok_json("{\"changed\":${set_case_status(h.cfg, "*", "resolved")}}") }
+        if b == "cases" && (d == "resolve" || d == "reopen") {
+            if set_case_status(h.cfg, c, if d == "resolve" { "resolved" } else { "open" }) == 0 { fail Refused { code: 404, msg: "no such case" } }
+            return ok_json("{\"changed\":1}")
+        }
+    }
+    if a == "config" { return config_route(h, r, f, b)? }
+    let _ = put
+    fail Refused { code: 404, msg: "not found" }
+}
+
+pub fn monitors_route(h: view Hub, r: Req, f: Fleet, id: str, act: str) -> Resp needs { Io, std.os.Libc } fails { Oops, Refused } {
+    let next = f.clone()
+    if r.method == "POST" && (id.is_empty() || id == "test") {
+        let m = body_monitor(r)?
+        normalize_monitor(mut m)?
+        validate_monitor(m)?
+        if id == "test" { m.id = "test-run"; return ok_json(std.json.encode(run_probe(m, h.root))) }
+        if f.monitors.len() >= MAX_MONITORS { fail Oops { msg: "at most ${MAX_MONITORS} monitors" } }
+        let base = m.id.clone()
+        let n: u64 = 2
+        while find_monitor(f, m.id).is_some() { m.id = "${base}-${n}"; n = n + 1 }
+        next.monitors.push(m.clone())
+        let _ = commit(h, f, next, "added ${m.name}")?
+        return Resp { code: 201, text: std.json.encode(monitor_public(m)) }
+    }
+    let old = find_monitor(f, id) ?? fail Refused { code: 404, msg: "no such monitor" }
+    if r.method == "POST" && act == "probe" { return ok_json(std.json.encode(check_now(h, old))) }
+    let m = old.clone()
+    if r.method == "POST" && act == "pause" { m.paused = !m.paused }
+    else if r.method == "PUT" {
+        m = body_monitor(r)?
+        m.id = old.id.clone()
+        m.headers = unmask_headers(m.headers, old.headers)
+        normalize_monitor(mut m)?
+        validate_monitor(m)?
+    } else if r.method != "DELETE" { fail Refused { code: 405, msg: "method not allowed" } }
+    next.monitors = []
+    for x in f.monitors { if x.id != id { next.monitors.push(x.clone()) } else if r.method != "DELETE" { next.monitors.push(m.clone()) } }
+    let _ = commit(h, f, next, "${if r.method == "DELETE" { "removed" } else if act == "pause" { if m.paused { "paused" } else { "resumed" } } else { "edited" }} ${old.name}")?
+    if r.method == "DELETE" { return ok_json("{\"deleted\":${js(id)}}") }
+    ok_json(std.json.encode(monitor_public(m)))
+}
+
+pub fn providers_route(h: view Hub, r: Req, f: Fleet, id: str, act: str) -> Resp needs { Io } fails { Oops, Refused } {
+    let next = f.clone()
+    if r.method == "POST" && id.is_empty() {
+        let p = try { std.json.decode<Provider>(clean_body(r)?)? } catch { Oops { msg } => fail Oops { msg: msg }, e => fail Oops { msg: e.format() } }
+        normalize_provider(mut p)
+        let list = Vec.new<Provider>()
+        let found = false
+        for o in f.providers {
+            if o.id != p.id { list.push(o.clone()); continue }
+            found = true
+            // Secrets are never sent to the browser, so a blank one means "keep it".
+            if p.token.is_empty() || p.token == SECRET_KEPT { p.token = o.token.clone() }
+            if p.password.is_empty() || p.password == SECRET_KEPT { p.password = o.password.clone() }
+            if (p.url.is_empty() && p.type != "ntfy") || p.url == SECRET_KEPT { p.url = o.url.clone() }
+            p.headers = if p.headers is .None { o.headers.clone() } else { unmask_headers(p.headers, o.headers) }
+            list.push(p.clone())
+        }
+        if !found { list.push(p.clone()) }
+        validate_provider(p)?
+        next.providers = list
+        let _ = commit(h, f, next, "alert provider ${p.name} saved")?
+        return ok_json(std.json.encode(provider_public(p)))
+    }
+    let p = find_provider(f, id) ?? fail Refused { code: 404, msg: "no such alert provider" }
+    if r.method == "POST" && act == "test" {
+        let ev = deliver(h.root, p, Monitor { id: "test", name: "Test alert", group: "Periods" }, ProbeResult {}, "test", "If you can read this, alerts work.")
+        if ev.success { return ok_json(std.json.encode(ev)) }
+        return Resp { code: 502, text: "{\"event\":${std.json.encode(ev)},\"error\":${js(ev.error)}}" }
+    }
+    if r.method == "DELETE" {
+        next.providers = []
+        for o in f.providers { if o.id != id { next.providers.push(o.clone()) } }
+        if next.providers.len() == f.providers.len() { fail Refused { code: 404, msg: "no such alert provider" } }
+        let _ = commit(h, f, next, "alert provider ${p.name} removed")?
+        return ok_json("{\"deleted\":${js(id)}}")
+    }
+    fail Refused { code: 405, msg: "method not allowed" }
+}
+
+pub fn config_route(h: view Hub, r: Req, f: Fleet, what: str) -> Resp needs { Io } fails { Oops, Refused } {
+    if what == "validate" && r.method == "POST" { return ok_json(std.json.encode(yaml_lint(h, r).0)) }
+    let rev = fleet_revision(f)
+    if what == "yaml" && r.method == "PUT" {
+        let want = r.head("x-periods-revision")
+        if !want.is_empty() && want != rev { fail Refused { code: 409, msg: "the config changed since you loaded it; reload and try again" } }
+        let got = yaml_lint(h, r)
+        if !got.0.valid { return Resp { code: 422, text: "{\"error\":${js(got.0.errors.get_cloned(0) ?? "invalid config")},\"report\":${std.json.encode(got.0)}}" } }
+        return applied(h, commit(h, f, got.1, diff_summary(got.0.diff))?, got.0)
+    }
+    if what == "settings" && r.method == "PUT" {
+        let want = body_field(r, "revision")
+        if !want.is_empty() && want != rev { fail Refused { code: 409, msg: "the config changed since you loaded it; reload and try again" } }
+        let next = f.clone()
+        next.title = body_field(r, "title").trim()
+        next.subtitle = body_field(r, "subtitle").trim()
+        if next.title.is_empty() { fail Oops { msg: "a title is required" } }
+        next.public_status = body_flag(r, "public_status")
+        next.metrics = body_flag(r, "metrics")
+        let done = commit(h, f, next, "settings updated")?
+        return applied(h, done, LintReport { valid: true, monitor_count: done.monitors.len(), provider_count: done.providers.len(), diff: fleet_diff(f, done) })
+    }
+    if what == "rollback" && r.method == "POST" {
+        let want = body_field(r, "revision")
+        let known = false
+        for x in load_revisions(h.root) { if x.revision == want { known = true } }
+        if !known { fail Refused { code: 404, msg: "no such revision" } }
+        let old = parse_fleet(read_or("${h.root}/revisions/${want}.yaml", ""))
+        if old.diags.len() > 0 { fail Refused { code: 409, msg: "that revision no longer loads" } }
+        let done = commit(h, f, old.fleet, "rolled back to ${want[0..8]}")?
+        return ok_json("{\"rolled_back\":true,\"revision\":\"${fleet_revision(done)}\",\"yaml\":${js(fleet_yaml(done, true))},\"diff\":${std.json.encode(fleet_diff(f, done))},\"revisions\":${std.json.encode(load_revisions(h.root))}}")
+    }
+    fail Refused { code: 404, msg: "not found" }
+}
+
+// ---------- public bits ----------
+
+pub fn public_status(h: view Hub) -> Resp needs { std.sys.Fs, std.sys.Clock } {
+    let f = fleet_of(h)
+    let s = tally(h, f, load_incidents(h.root), true).s
+    let out = Vec.new<str>()
+    for m in f.monitors {
+        let v = load_view(h.root, m.id).meta
+        out.push("{\"id\":${js(m.id)},\"name\":${js(m.name)},\"group\":${js(m.group)},\"status\":\"${status_of(m, in_maintenance(f, m, now_ns()), v)}\",\"uptime_24h\":${v.up24},\"latency_ms\":${v.ms}}")
+    }
+    ok_json("{\"status\":\"${s.overall_status}\",\"readiness_score\":${s.readiness_score},\"fleet_uptime_24h\":${s.fleet_uptime_24h},\"open_incidents\":${s.open_incidents},\"monitors\":[${std.text.join(out, ",")}],\"updated_at\":\"${s.server_time}\"}")
+}
+
+pub fn metrics(h: view Hub, r: Req) -> Resp needs { Io } {
+    let f = fleet_of(h)
+    if !f.metrics { return err_json(404, "metrics are off") }
+    if !f.public_status && !signed_in(h, r) { return err_json(401, "login required") }
+    let up = "# TYPE periods_monitor_up gauge\n"
+    let ms = "# TYPE periods_monitor_response_time_ms gauge\n"
+    let pc = "# TYPE periods_monitor_uptime_24h_percent gauge\n"
+    let ce = "# TYPE periods_monitor_cert_expiry_days gauge\n"
+    for m in f.monitors {
+        let v = load_view(h.root, m.id).meta
+        let l = "{id=${js(m.id)},name=${js(m.name)},group=${js(m.group)}}"
+        up.push("periods_monitor_up${l} ${if v.success { 1u64 } else { 0u64 }}\n")
+        ms.push("periods_monitor_response_time_ms${l} ${v.ms}\n")
+        pc.push("periods_monitor_uptime_24h_percent${l} ${v.up24}\n")
+        if v.cert_days != 0.0 { ce.push("periods_monitor_cert_expiry_days${l} ${v.cert_days}\n") }
+    }
+    let s = security_summary(h.cfg, now_seconds())
+    Resp { ctype: "text/plain; version=0.0.4; charset=utf-8", text: "${up}${ms}${pc}${ce}# TYPE periods_open_cases gauge\nperiods_open_cases ${s.open_cases}\n# TYPE periods_ssh_bots_today gauge\nperiods_ssh_bots_today ${s.ssh_bots_today}\n" }
+}
+
+pub fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;") }
+
+pub fn badge(h: view Hub, p: str) -> Resp needs { std.sys.Fs } {
+    let rest = p[15..p.len()].clone()
+    let seg = rest.split("/")
+    let f = fleet_of(h)
+    let m = find_monitor(f, seg[0]) ?? return err_json(404, "no such monitor")
+    let v = load_view(h.root, m.id)
+    let label = m.name.clone()
+    let val = ascii_upper(v.meta.status)
+    let color = if v.meta.status == "up" { "#3f9b63" } else if v.meta.status == "down" { "#d9123a" } else { "#c98a1b" }
+    let kind = (seg.get_cloned(1) ?? "").replace(".svg", "")
+    if kind == "uptime" {
+        let s = try { std.json.decode<Stats>(v.stats)? } catch { _ => Stats {} }
+        let span = (seg.get_cloned(2) ?? "24h").replace(".svg", "")
+        let n = if span == "7d" { s.uptime_7d } else if span == "30d" { s.uptime_30d } else if span == "90d" { s.uptime_90d } else if span == "1h" { s.uptime_1h } else { s.uptime_24h }
+        label = "UPTIME ${ascii_upper(safe_token(span, 4))}"
+        val = "${n}%"
+        color = if n >= 99.0 { "#3f9b63" } else if n >= 95.0 { "#c98a1b" } else { "#d9123a" }
+    } else if kind == "latency" { label = "LATENCY"; val = "${v.meta.avg.to_u64()}ms"; color = if v.meta.avg > 800.0 { "#c98a1b" } else { "#3f9b63" } }
+    else if !kind.starts_with("status") { return err_json(404, "not found") }
+    let l = xml(clip(ascii_upper(label), 40))
+    let a = std.num.min(label.len(), 40) * 8 + 22
+    let b = val.len() * 8 + 34
+    Resp { ctype: "image/svg+xml", cache: "public, max-age=30", text: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${a + b}\" height=\"28\" role=\"img\" aria-label=\"${l}: ${xml(val)}\"><rect width=\"${a + b}\" height=\"28\" fill=\"#0d0808\"/><rect x=\"1\" y=\"1\" width=\"${a + b - 2}\" height=\"26\" fill=\"none\" stroke=\"#5a1a22\" stroke-width=\"2\"/><rect x=\"${a}\" y=\"8\" width=\"12\" height=\"12\" fill=\"${color}\"/><g font-family=\"monospace\" font-weight=\"700\" font-size=\"12\" fill=\"#f3e9e6\"><text x=\"11\" y=\"18\">${l}</text><text x=\"${a + 20}\" y=\"18\">${xml(val)}</text></g></svg>" }
+}
+
+pub fn rss(h: view Hub, f: Fleet) -> Resp needs { std.sys.Fs } {
+    let o = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel><title>${xml(f.title)}</title><description>${xml(f.subtitle)}</description>\n"
+    let n: u64 = 0
+    for i in load_incidents(h.root) {
+        if n >= 30 { break }
+        n = n + 1
+        let day = if rfc_ns(i.started_at) is .Some(ns) { std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ns }), "%a, %d %b %Y %H:%M:%S GMT") } else { "" }
+        o.push("<item><title>[${ascii_upper(i.status)}] ${xml(i.monitor_name)}</title><guid isPermaLink=\"false\">${xml(i.id)}</guid><pubDate>${day}</pubDate><description>${xml(i.summary)}</description></item>\n")
+    }
+    o.push("</channel></rss>\n")
+    Resp { ctype: "application/rss+xml; charset=utf-8", text: o }
+}
+
+/// A page made for bots. It looks ordinary; every visit is written down.
+pub fn decoy(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock } {
+    if !traffic_connected(h.cfg, now_ns()).0 {
+        append_log("${h.cfg.state_dir}/webtrap-events.jsonl", "webtrap host=${safe_token(target_host(r.head("host")), 100)} ip=${safe_token(r.ip, 64)} path=${safe_token(r.path, 120)} method=${safe_token(r.method, 10)} ua=${if r.head("user-agent").is_empty() { "none" } else { safe_token(r.head("user-agent"), 160) }} ts=${now_seconds()}\n")
+    }
+    let p = ascii_lower(r.path)
+    let html = "text/html; charset=utf-8"
+    if p.contains(".env") { return Resp { ctype: "text/plain; charset=utf-8", text: "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-portal-2024\nMAIL_MAILER=smtp\n" } }
+    if p.contains("/.git") { return Resp { ctype: "text/plain; charset=utf-8", text: "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n" } }
+    if p.starts_with(LURE_PATH) {
+        let n = text_hash(p)
+        return Resp { ctype: html, text: "<!doctype html><title>Index of ${xml(p)}</title><h1>Index of ${xml(p)}</h1><hr><pre><a href=\"../\">../</a>\n<a href=\"${LURE_PATH}${n[0..6]}/\">archive-${n[0..6]}/</a>\n<a href=\"${LURE_PATH}${n[6..12]}/\">archive-${n[6..12]}/</a>\n<a href=\"${LURE_PATH}users-${n[12..16]}.csv\">users-${n[12..16]}.csv</a></pre><hr>" }
+    }
+    if p.contains("wp-") { return Resp { ctype: html, text: "<!doctype html><html lang=\"en-US\"><head><title>Log In &lsaquo; Portal &#8212; WordPress</title><meta name=\"robots\" content=\"noindex\"></head><body class=\"login\"><form name=\"loginform\" action=\"/wp-login.php\" method=\"post\"><label>Username or Email Address <input name=\"log\"></label><label>Password <input type=\"password\" name=\"pwd\"></label><input type=\"submit\" value=\"Log In\"></form></body></html>" } }
+    Resp { ctype: html, text: "<!doctype html><html><head><title>Sign in</title></head><body><form method=\"post\"><label>User <input name=\"user\"></label><label>Password <input type=\"password\" name=\"password\"></label><button>Sign in</button></form></body></html>" }
+}
+
+// ---------- static files ----------
+
+pub fn mime(name: str) -> str {
+    if name.ends_with(".js") { "text/javascript; charset=utf-8" } else if name.ends_with(".css") { "text/css; charset=utf-8" } else if name.ends_with(".html") { "text/html; charset=utf-8" } else if name.ends_with(".svg") { "image/svg+xml" } else if name.ends_with(".png") { "image/png" } else if name.ends_with(".woff2") { "font/woff2" } else if name.ends_with(".webmanifest") { "application/manifest+json" } else { "application/octet-stream" }
+}
+
+/// Only plain names inside the web folder, at most one level deep.
+pub fn static_name(path: str) -> Option<str> {
+    if path == "/" { return .Some("index.html") }
+    let s = path[1..path.len()].clone()
+    let base = if s.starts_with("assets/") { s[7..s.len()].clone() } else { s.clone() }
+    if base.is_empty() || base.len() > 100 || base.starts_with(".") || base.contains("..") || base.contains("/") || safe_token(base, 100) != base || !base.contains(".") { return .None }
+    .Some(s)
+}
+
+pub fn static_file(h: view Hub, r: Req) -> Resp needs { std.sys.Fs } {
+    let name = static_name(r.path) ?? return Resp { code: 404, ctype: "text/plain; charset=utf-8", text: "Not found\n" }
+    let file = "${h.web_dir}/${name}"
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else if name == "index.html" { "no-cache" } else { "public, max-age=86400" }
+    let zip = r.head("accept-encoding").contains("gzip") && file_there("${file}.gz")
+    let raw = try { std.sys.Fs.read(if zip { "${file}.gz" } else { file })? } catch { _ => {
+        if name == "index.html" { return Resp { code: 503, ctype: "text/plain; charset=utf-8", text: "The dashboard files are missing. Build web/ and set web_dir in the config.\n" } }
+        return Resp { code: 404, ctype: "text/plain; charset=utf-8", text: "Not found\n" }
+    } }
+    Resp { ctype: mime(name), raw: raw, cache: cache, zipped: zip }
+}
+
+// ---------- live events ----------
+
+pub fn stream(h: view Hub, fd: std.os.Fd, r: Req) needs { Io, std.os.Libc } {
+    let full = h.m.with { mut e => if e.streams >= MAX_STREAMS { true } else { e.streams = e.streams + 1; false } }
+    if full { respond(fd, r, err_json(503, "too many open dashboards")); return }
+    follow(h, fd, r)
+    h.m.with { mut e => e.streams = e.streams - 1 }
+}
+
+pub fn send_text(fd: std.os.Fd, s: str) -> bool needs { Io, std.os.Libc } { let b = std.bytes.Bytes.new(); b.push_str(s); send_all(fd, b, 10000) }
+
+pub fn follow(h: view Hub, fd: std.os.Fd, r: Req) needs { Io, std.os.Libc } {
+    let log = "${h.root}/events.log"
+    let at = file_size(log)
+    if !send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n${SAFE_HEADERS}\r\nevent: connected\ndata: {\"status\":\"connected\"}\n\n") { return }
+    let last = now_seconds()
+    let on = true
+    while on {
+        // Doubles as the pause, and notices at once when the browser leaves.
+        if wait_readable(fd, 500) { return }
+        let size = file_size(log)
+        if size != at {
+            let got = try { read_new(log, at)? } catch { _ => ("", size) }
+            at = got.1
+            let out = ""
+            for line in got.0.lines() { if find_opt(line, "\t") is .Some(i) { out.push("event: ${line[0..i]}\ndata: ${line[(i + 1)..line.len()]}\n\n") } }
+            if !out.is_empty() { if !send_text(fd, out) { return }; last = now_seconds() }
+        }
+        let now = now_seconds()
+        if now >= last + 20 {
+            last = now
+            if !send_text(fd, ": hi\n\n") { return }
+        }
+        if !h.password.is_empty() && session_end(h, r, now) == 0 { let _ = send_text(fd, "event: session_expired\ndata: {}\n\n"); return }
+    }
+}
+
+// ---------- the process ----------
+
+pub fn client(h: view Hub, fd: std.os.Fd) needs { Io, std.os.Libc } {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => () }
+    let bad = Resp {}
+    let r = try { read_request(fd)? } catch { e => { bad = e.clone(); Req { method: "" } } }
+    if r.method.is_empty() { if !bad.text.contains("closed") { respond(fd, Req {}, bad) }; return }
+    if r.path == "/api/v1/events" && r.method == "GET" {
+        if !host_ok(h, r) || !same_origin(r) { respond(fd, r, err_json(403, "blocked")); return }
+        if !signed_in(h, r) { respond(fd, r, err_json(401, "login required")); return }
+        stream(h, fd, r)
+        return
+    }
+    respond(fd, r, route(h, r))
+}
+
+pub fn acceptor(h: view Hub, listener: std.os.Fd) needs { Io, std.os.Libc } {
+    let on = true
+    while on {
+        let c = try { std.sys.Net.accept(listener)? } catch { _ => { pause_ms(100); continue } }
+        client(h, c)
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+pub fn worker(h: view Hub, listener: std.os.Fd, i: u64) needs { Io, std.os.Libc } {
+    if i == 0 { janitor(h) } else if i <= 6 { prober(h) } else { acceptor(h, listener) }
+}
+
+pub fn pick_web_dir(cfg: Config) -> str needs { Io } {
+    if !cfg.web_dir.is_empty() { return cfg.web_dir.clone() }
+    let me = std.path.parent(try { std.sys.Process.self_path()? } catch { _ => "." }) ?? "."
+    for d in ["${me}/web", "${me}/../web", "${me}/../share/periods/web", "web/dist"] { if file_there("${d}/index.html") { return d.clone() } }
+    "web/dist"
+}
+
+pub fn cmd_web(cfg: Config, bind0: str, auth: str) -> u8 needs { App } {
+    let bind = if bind0.is_empty() { "127.0.0.1:8787" } else { bind0.clone() }
+    let hp = split_target(bind, "")
+    let port = try { std.num.parse_u16(hp.1)? } catch { _ => { std.sys.Stdio.eprintln("periods: bad --bind ${bind}"); return 1 } }
+    let host = if hp.0 == "localhost" { "127.0.0.1" } else { hp.0.clone() }
+    let locked = auth == "password" || auth == "token"
+    if !locked && !(auth.is_empty() || auth == "none") { std.sys.Stdio.eprintln("periods: --auth must be password or none"); return 1 }
+    if !locked && !host.starts_with("127.") { std.sys.Stdio.eprintln("periods: refusing to listen on ${host} without --auth password"); return 1 }
+    let password = ""
+    if locked {
+        password = std.sys.Env.var("PERIODS_WEB_PASSWORD") ?? (std.sys.Env.var("PERIODS_WEB_TOKEN") ?? "")
+        if password.len() < 8 { std.sys.Stdio.eprintln("periods: set PERIODS_WEB_PASSWORD to at least 8 characters"); return 1 }
+    }
+    let hours = parse_u64_safe(std.sys.Env.var("PERIODS_SESSION_HOURS") ?? "")
+    let ttl = if hours == 0 || hours > 720 { 43200 } else { hours * 3600 }
+    let root = monitor_root(cfg)
+    if !file_there(cfg.monitors_file) && !save_json(cfg.monitors_file, starter_monitors()) { std.sys.Stdio.eprintln("periods: cannot create ${cfg.monitors_file}"); return 1 }
+    let p = parse_fleet(read_or(cfg.monitors_file, ""))
+    if p.diags.len() > 0 { for d in p.diags { std.sys.Stdio.eprintln("periods: ${cfg.monitors_file}:${d.line}: ${d.message}") }; return 1 }
+    let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { _ => { std.sys.Stdio.eprintln("periods: bad address ${host}"); return 1 } }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { _ => { std.sys.Stdio.eprintln("periods: cannot listen on ${bind}"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let e = Engine { started: iso_ms(now_ns()) }
+    e.sessions = try { std.json.decode<Map<str, u64>>(read_or("${root}/sessions.json", "{}"))? } catch { _ => Map.new() }
+    let hub = Hub { cfg: cfg.clone(), root: root.clone(), password: password, web_dir: pick_web_dir(cfg), bind: bind.clone(), ttl: ttl, m: std.sync.Mutex.new(e) }
+    let last: Map<str, u64> = Map.new()
+    for m in p.fleet.monitors { if rfc_ns(load_view(root, m.id).meta.ts) is .Some(ns) { last.insert(m.id.clone(), (ns / 1000000).to_u64()) } }
+    install(hub, p.fleet, last)
+    if load_revisions(root).len() == 0 { push_revision(root, p.fleet, "starting config") }
+    say("periods: http://${bind} watching ${p.fleet.monitors.len()} monitors, login ${if locked { "on" } else { "off" }}")
+    std.tasks.for_n_unordered(WORKERS, WORKERS, |i| worker(hub, listener, i))
+    let Hub { m, .. } = move hub
+    let _ = std.sync.Mutex.into_inner(move m)
+    0
+}
+
+test "request heads are strict" {
+    let r = try { parse_head("GET /a/b?x=1&y=2 HTTP/1.1\r\nHost: a.example\r\nCookie: a=1; periods_session=zz")? } catch { Oops { msg } => { assert msg == ""; return } }
+    assert r.path == "/a/b"
+    assert query_value(r.query, "y") == "2"
+    assert cookie_value(r.head("cookie"), COOKIE) == "zz"
+    for bad in ["GET / HTTP/1.1\r\nTransfer-Encoding: chunked", "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2", "GET http://x/ HTTP/1.1", "GET / HTTP/1.1\r\nBad Header: x", ""] {
+        assert !(try { let _r = parse_head(bad)?; true } catch { _ => false })
+    }
+}
+
+test "origin and client address checks" {
+    let r = Req {}
+    r.headers.insert("host", "p.example")
+    assert same_origin(r)
+    r.headers.insert("origin", "https://p.example")
+    assert same_origin(r)
+    r.headers.insert("origin", "https://p.example.evil.com")
+    assert !same_origin(r)
+    r.headers.insert("origin", "https://p.example")
+    r.headers.insert("sec-fetch-site", "cross-site")
+    assert !same_origin(r)
+    assert client_ip("127.0.0.1", "9.9.9.9, 1.2.3.4") == "1.2.3.4"
+    assert client_ip("5.6.7.8", "1.2.3.4") == "5.6.7.8"
+    assert client_ip("127.0.0.1", "junk") == "127.0.0.1"
+}
+
+test "static names stay inside the folder" {
+    assert (static_name("/") ?? "") == "index.html"
+    assert static_name("/assets/a-b.js").is_some()
+    for bad in ["/../x.js", "/assets/../../x.js", "/.env", "/assets/a/b.js", "/a b.js", "/plain"] { assert static_name(bad).is_none() }
+}
+
+test "login attempts run out" {
+    let m: Map<str, Vec<u64>> = Map.new()
+    let i: u64 = 0
+    while i < 10 { assert allow(mut m, "a", 1000, 600, 10); i = i + 1 }
+    assert !allow(mut m, "a", 1001, 600, 10)
+    assert allow(mut m, "b", 1001, 600, 10)
+    assert allow(mut m, "a", 1700, 600, 10)
+}

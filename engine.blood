@@ -1,0 +1,383 @@
+namespace periods
+
+// Shared state of the web process, the uptime scheduler and every change to monitors.yaml.
+
+pub struct Engine {
+    fleet: Fleet = Fleet {},
+    stamp: str = "",
+    next: Map<str, u64> = Map.new(),
+    busy: Map<str, u64> = Map.new(),
+    logins: Map<str, Vec<u64>> = Map.new(),
+    writes: Map<str, Vec<u64>> = Map.new(),
+    sessions: Map<str, u64> = Map.new(),
+    streams: u64 = 0,
+    started: str = "",
+}
+
+/// `password` is empty when the dashboard has no login (loopback only).
+pub linear struct Hub { cfg: Config, root: str, password: str, web_dir: str, bind: str, ttl: u64, m: std.sync.Mutex<Engine> }
+
+pub struct Job { m: Monitor, f: Fleet }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000).to_u64() }
+
+pub fn fleet_of(h: view Hub) -> Fleet { h.m.with { mut e => e.fleet.clone() } }
+
+/// Swaps in a new fleet and plans when each monitor runs next.
+pub fn adopt(mut e: Engine, f: Fleet, stamp: str, now: u64, last: Map<str, u64>) {
+    let next: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    for m in f.monitors {
+        i = i + 1
+        let changed = true
+        for o in e.fleet.monitors { if o == m { changed = false } }
+        let gap = duration_ms_or(m.interval, 30000)
+        let at = now + (i % 40) * 150
+        if !changed { at = e.next.lookup(m.id) ?? at } else if last.lookup(m.id) is .Some(t) { if t + gap > at { at = std.num.min(t + gap, now + gap) } }
+        next.insert(m.id.clone(), at)
+    }
+    e.fleet = f.clone()
+    e.next = next
+    e.stamp = stamp.clone()
+}
+
+pub fn install(h: view Hub, f: Fleet, last: Map<str, u64>) needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = file_stamp(h.cfg.monitors_file)
+    let now = now_ms()
+    h.m.with { mut e => adopt(mut e, f, stamp, now, last) }
+    // A monitor removed from the file by hand must not leave an incident open for good.
+    for i in load_incidents(h.root) { if i.status == "open" && find_monitor(f, i.monitor_id).is_none() { let _ = resolve_incident(h.root, i.id, now_ns()) } }
+}
+
+/// Picks up edits made to monitors.yaml by hand. A broken file keeps the old config running.
+pub fn reload_if_changed(h: view Hub) needs { Io } {
+    let stamp = file_stamp(h.cfg.monitors_file)
+    let known = h.m.with { mut e => e.stamp.clone() }
+    if stamp.is_empty() || stamp == known { return }
+    let p = parse_fleet(read_or(h.cfg.monitors_file, ""))
+    if p.diags.len() > 0 {
+        std.sys.Stdio.eprintln("periods: monitors.yaml line ${p.diags[0].line}: ${p.diags[0].message} (keeping the old config)")
+        h.m.with { mut e => e.stamp = stamp.clone() }
+        return
+    }
+    install(h, p.fleet, Map.new())
+    emit(h.root, "config_reloaded", "{}", now_ns())
+}
+
+pub fn take_due(mut e: Engine, now: u64) -> Option<Job> {
+    for m in e.fleet.monitors {
+        if m.paused || e.busy.contains(m.id) { continue }
+        if (e.next.lookup(m.id) ?? 0) <= now {
+            e.busy.insert(m.id.clone(), now)
+            e.next.insert(m.id.clone(), now + duration_ms_or(m.interval, 30000))
+            return .Some(Job { m: m.clone(), f: e.fleet.clone() })
+        }
+    }
+    .None
+}
+
+/// Runs one check and records everything that follows from it.
+pub fn check_monitor(root: str, f: Fleet, m: Monitor) -> ProbeResult needs { Io, std.os.Libc } {
+    let r = run_probe(m, root)
+    let now = now_ns()
+    let maint = in_maintenance(f, m, now)
+    if maint { r.status = "maintenance" }
+    let stats = record_result(root, r, f.max_history, (now / 1000000000).to_u64())
+    emit(root, "probe", "{\"monitor_id\":${js(m.id)},\"monitor_name\":${js(m.name)},\"group\":${js(m.group)},\"in_maintenance\":${maint},\"result\":${std.json.encode(r)},\"stats\":${std.json.encode(stats)}}", now)
+    if !maint {
+        let inc = track_incident(root, m, r, now)
+        if !inc.is_empty() { emit(root, "incident", inc, now) }
+        process_alerts(root, f, m, r)
+    }
+    r
+}
+
+pub fn prober(h: view Hub) needs { Io, std.os.Libc } {
+    let on = true
+    while on {
+        let now = now_ms()
+        let job = h.m.with { mut e => take_due(mut e, now) }
+        if job is .Some(j) {
+            let _ = check_monitor(h.root, j.f, j.m)
+            h.m.with { mut e => let _ = e.busy.remove(j.m.id) }
+        } else { pause_ms(400) }
+    }
+}
+
+/// Runs a check right now for someone waiting on the answer.
+pub fn check_now(h: view Hub, m: Monitor) -> ProbeResult needs { Io, std.os.Libc } {
+    let f = fleet_of(h)
+    let tries: u64 = 0
+    let mine = false
+    while !mine && tries < 100 {
+        let now = now_ms()
+        mine = h.m.with { mut e => if e.busy.contains(m.id) { false } else { e.busy.insert(m.id.clone(), now); true } }
+        if !mine { pause_ms(150) }
+        tries = tries + 1
+    }
+    let r = check_monitor(h.root, f, m)
+    h.m.with { mut e => let _ = e.busy.remove(m.id) }
+    r
+}
+
+pub fn janitor(h: view Hub) needs { Io } {
+    let tick: u64 = 0
+    let on = true
+    while on {
+        pause_ms(1000)
+        tick = tick + 1
+        reload_if_changed(h)
+        if tick % 60 == 0 { let now = now_seconds(); h.m.with { mut e => sweep(mut e, now) } }
+    }
+}
+
+pub fn keep_recent(m: Map<str, Vec<u64>>, now: u64) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for k in m.keys() { let v = m.lookup(k) ?? []; if v.len() > 0 && v[v.len() - 1] + 600 > now { out.insert(k.clone(), v) } }
+    out
+}
+
+pub fn sweep(mut e: Engine, now: u64) {
+    e.logins = keep_recent(e.logins, now)
+    e.writes = keep_recent(e.writes, now)
+    let live: Map<str, u64> = Map.new()
+    for k in e.sessions.keys() { let t = e.sessions.lookup(k) ?? 0; if t > now { live.insert(k.clone(), t) } }
+    e.sessions = live
+}
+
+/// Counts one hit for `who` and says whether it is within `max` per `window` seconds.
+pub fn allow(mut m: Map<str, Vec<u64>>, who: str, now: u64, window: u64, max: u64) -> bool {
+    let v = Vec.new<u64>()
+    for t in m.lookup(who) ?? [] { if t + window > now { v.push(t) } }
+    let ok = v.len() < max
+    if ok { v.push(now) }
+    if m.contains(who) || m.len() < 5000 { m.insert(who.clone(), v) } else { ok = false }
+    ok
+}
+
+// ---------- changing monitors.yaml ----------
+
+@derive(std.Json)
+pub struct Revision { revision: str = "", timestamp: str = "", summary: str = "", monitors: u64 = 0 }
+
+pub fn load_revisions(root: str) -> Vec<Revision> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<Revision>>(read_or("${root}/revisions/index.json", "[]"))? } catch { _ => [] }
+}
+
+pub fn push_revision(root: str, f: Fleet, summary: str) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = "${root}/revisions"
+    let _ = try { ensure_dir(dir)? } catch { _ => () }
+    let text = fleet_yaml(f, false)
+    let rev = text_hash(text)
+    if !save_json("${dir}/${rev}.yaml", text) { return }
+    let list: Vec<Revision> = [Revision { revision: rev.clone(), timestamp: iso_ms(now_ns()), summary: summary.clone(), monitors: f.monitors.len() }]
+    for r in load_revisions(root) {
+        if r.revision == rev { continue }
+        if list.len() < 10 { list.push(r.clone()) } else { let _ = try { std.sys.Fs.remove("${dir}/${r.revision}.yaml")? } catch { _ => () } }
+    }
+    let _ = save_json("${dir}/index.json", std.json.encode(list))
+}
+
+/// Why a change was refused, with the HTTP status that fits.
+pub struct Refused { code: u64, msg: str }
+
+/// Writes `next` if nobody changed the file since `base`, then puts it to work.
+pub fn commit(h: view Hub, base: Fleet, next0: Fleet, summary: str) -> Fleet needs { Io } fails { Refused } {
+    let c = YCtx { raw: "", diags: [], section: "", idx: .None }
+    let next = next0.clone()
+    normalize_fleet(mut next, mut c)
+    if c.diags.len() > 0 { fail Refused { code: 400, msg: c.diags[0].message.clone() } }
+    let lock = try { hold("${h.root}/config.lock")? } catch { _ => fail Refused { code: 500, msg: "could not lock the config" } }
+    defer std.sys.Fs.close_quiet(move lock)
+    let raw = read_or(h.cfg.monitors_file, "")
+    if !raw.is_empty() {
+        let disk = parse_fleet(raw)
+        if disk.diags.len() > 0 { fail Refused { code: 409, msg: "monitors.yaml has an error on line ${disk.diags[0].line}: ${disk.diags[0].message}. Fix the file first." } }
+        if !(disk.fleet == base) { fail Refused { code: 409, msg: "the config changed in the meantime; reload and try again" } }
+    }
+    if !save_json(h.cfg.monitors_file, fleet_yaml(next, false)) { fail Refused { code: 500, msg: "could not write monitors.yaml" } }
+    install(h, next, Map.new())
+    push_revision(h.root, next, summary)
+    for o in base.monitors {
+        let kept = false
+        for m in next.monitors { if m.id == o.id { kept = true } }
+        if !kept { forget_monitor(h.root, o.id) }
+    }
+    emit(h.root, "config_reloaded", "{}", now_ns())
+    next
+}
+
+pub fn forget_monitor(root: str, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    drop_monitor(root, id)
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move lock)
+    let keep = Vec.new<Incident>()
+    let list = load_incidents(root)
+    for i in list { if i.monitor_id != id { keep.push(i.clone()) } }
+    if keep.len() != list.len() { save_incidents(root, keep, now_ns()) }
+}
+
+// ---------- overview ----------
+
+@derive(std.Json)
+pub struct Summary {
+    title: str = "",
+    subtitle: str = "",
+    overall_status: str = "operational",
+    readiness_score: f64 = 100.0,
+    total_monitors: u64 = 0,
+    up_count: u64 = 0,
+    degraded_count: u64 = 0,
+    down_count: u64 = 0,
+    maintenance_count: u64 = 0,
+    paused_count: u64 = 0,
+    avg_latency_ms: f64 = 0.0,
+    fleet_uptime_24h: f64 = 100.0,
+    open_incidents: u64 = 0,
+    started_at: str = "",
+    server_time: str = "",
+    auth_required: bool = false,
+    demo_mode: bool = false,
+}
+
+@derive(std.Json)
+pub struct SecuritySummary { open_cases: u64 = 0, urgent: u64 = 0, ssh_bots_today: u64 = 0, sentinel_ok: bool = false }
+
+pub fn status_of(m: Monitor, maint: bool, meta: ViewMeta) -> str {
+    if m.paused { return "paused" }
+    if maint { return "maintenance" }
+    meta.status.clone()
+}
+
+pub fn sentinel_beat(cfg: Config, now: u64) -> (bool, Heartbeat) needs { std.sys.Fs } {
+    let hb = try { std.json.decode<Heartbeat>(read_or("${cfg.state_dir}/heartbeat.json", "{}"))? } catch { _ => Heartbeat {} }
+    (hb.last_run_seconds + 120 > now, hb)
+}
+
+pub fn security_summary(cfg: Config, now: u64) -> SecuritySummary needs { std.sys.Fs } {
+    let st = load_state(cfg)
+    let s = SecuritySummary { sentinel_ok: sentinel_beat(cfg, now).0 }
+    for c in st.cases { if c.status == "open" { s.open_cases = s.open_cases + 1; if severity_rank(c.severity) >= 4 { s.urgent = s.urgent + 1 } } }
+    let day = iso_ms(now.to_i64() * 1000000000)[0..10].clone()
+    if st.days.len() > 0 { let d = st.days[st.days.len() - 1].clone(); if d.day == day { s.ssh_bots_today = d.ssh_bots } }
+    s
+}
+
+pub struct Tally { s: Summary, views: Vec<str> }
+
+/// Counts the fleet and, unless `slim`, encodes each monitor for the board.
+pub fn tally(h: view Hub, f: Fleet, incidents: Vec<Incident>, slim: bool) -> Tally needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ns()
+    let s = Summary { title: f.title.clone(), subtitle: f.subtitle.clone(), total_monitors: f.monitors.len(), started_at: h.m.with { mut e => e.started.clone() }, server_time: iso_ms(now), auth_required: !h.password.is_empty() }
+    let views = Vec.new<str>()
+    let lat: f64 = 0.0
+    let lat_n: f64 = 0.0
+    let up: f64 = 0.0
+    let up_n: f64 = 0.0
+    let open: Map<str, str> = Map.new()
+    for i in incidents { if i.status == "open" { s.open_incidents = s.open_incidents + 1; open.insert(i.monitor_id.clone(), std.json.encode(i)) } }
+    let connected = traffic_connected(h.cfg, now).0
+    let today = if connected && !slim { load_day(h.cfg, iso_ms(now)[0..10].clone()) } else { DayFile {} }
+    for m in f.monitors {
+        let v = load_view(h.root, m.id)
+        let maint = in_maintenance(f, m, now)
+        let st = status_of(m, maint, v.meta)
+        if st == "up" { s.up_count = s.up_count + 1 }
+        else if st == "degraded" { s.degraded_count = s.degraded_count + 1 }
+        else if st == "down" { s.down_count = s.down_count + 1 }
+        else if st == "maintenance" { s.maintenance_count = s.maintenance_count + 1 }
+        else if st == "paused" { s.paused_count = s.paused_count + 1 }
+        if v.meta.ms > 0 && !m.paused { lat = lat + v.meta.ms.to_f64(); lat_n = lat_n + 1.0 }
+        if v.meta.checks > 0 && !m.paused { up = up + v.meta.up24; up_n = up_n + 1.0 }
+        if slim { continue }
+        let o = "{\"config\":${std.json.encode(monitor_public(m))},\"status\":\"${st}\",\"in_maintenance\":${maint},"
+        if !v.latest.is_empty() { o.push("\"latest\":${v.latest},") }
+        o.push("\"history\":${v.history},\"stats\":${v.stats}")
+        if open.lookup(m.id) is .Some(x) { o.push(",\"open_incident\":${x}") }
+        if connected {
+            let t = today.hosts.lookup(target_host(m.url)) ?? HostDay {}
+            o.push(",\"traffic\":{\"hits\":${t.hits},\"visitors\":${t.visitors},\"bots\":${t.bots},\"ai_bots\":${t.ai_bots},\"errors\":${t.errors},\"red_flags\":${t.red_flags}}")
+        }
+        o.push("}")
+        views.push(o)
+    }
+    let active = s.up_count + s.degraded_count + s.down_count
+    if active > 0 { s.readiness_score = round1((s.up_count * 100 + s.degraded_count * 72).to_f64() / active.to_f64()) }
+    if lat_n > 0.0 { s.avg_latency_ms = round1(lat / lat_n) }
+    if up_n > 0.0 { s.fleet_uptime_24h = round2(up / up_n) }
+    s.overall_status = if s.down_count > 0 { "outage" } else if s.degraded_count > 0 { "degraded" } else if s.maintenance_count > 0 && active == 0 { "maintenance" } else { "operational" }
+    Tally { s: s, views: views }
+}
+
+pub fn overview_json(h: view Hub) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let f = fleet_of(h)
+    let incidents = load_incidents(h.root)
+    let t = tally(h, f, incidents, false)
+    let groups = Vec.new<str>()
+    for m in f.monitors { if !groups.contains(m.group) { groups.push(m.group.clone()) } }
+    let provs = Vec.new<ProviderView>()
+    for p in f.providers { provs.push(provider_public(p)) }
+    let few = if incidents.len() > 40 { incidents.slice(0, 40) } else { incidents }
+    "{\"summary\":${std.json.encode(t.s)},\"monitors\":[${std.text.join(t.views, ",")}],\"groups\":${std.json.encode(groups)},\"incidents\":${std.json.encode(few)},\"maintenance\":${windows_json(f, now_ns())},\"providers\":${std.json.encode(provs)},\"security\":${std.json.encode(security_summary(h.cfg, now_seconds()))},\"traffic_connected\":${traffic_connected(h.cfg, now_ns()).0}}"
+}
+
+pub fn windows_json(f: Fleet, now: i64) -> str {
+    let out = Vec.new<Window>()
+    for w in f.windows { let x = w.clone(); x.active = window_active(w, now); out.push(x) }
+    std.json.encode(out)
+}
+
+pub fn find_monitor(f: Fleet, id: str) -> Option<Monitor> {
+    for m in f.monitors { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn detail_json(h: view Hub, m: Monitor, f: Fleet, limit: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v = load_view(h.root, m.id)
+    let maint = in_maintenance(f, m, now_ns())
+    let o = "{\"config\":${std.json.encode(monitor_public(m))},\"status\":\"${status_of(m, maint, v.meta)}\",\"in_maintenance\":${maint},"
+    if !v.latest.is_empty() { o.push("\"latest\":${v.latest},") }
+    o.push("\"history\":[${std.text.join(tail_lines("${mon_dir(h.root, m.id)}/history.jsonl", limit, 500000), ",")}],\"stats\":${v.stats}")
+    for i in load_incidents(h.root) { if i.monitor_id == m.id && i.status == "open" { o.push(",\"open_incident\":${std.json.encode(i)}"); break } }
+    // Ninety daily uptime buckets for the long history strip.
+    o.push(",\"days\":${std.json.encode(load_roll(mon_dir(h.root, m.id)).days)}}")
+    o
+}
+
+@derive(std.Json)
+pub struct SecurityView {
+    host: str = "",
+    sentinel_ok: bool = false,
+    last_seen: str = "",
+    errors: Vec<str> = [],
+    ssh_bots_today: u64 = 0,
+    ssh_bots_week: u64 = 0,
+    ssh_bots_month: u64 = 0,
+    days: Vec<DayCount> = [],
+    cases: Vec<Case> = [],
+    logins: Vec<LoginRec> = [],
+    honeyports: Vec<HoneyCfg> = [],
+    trap_paths: Vec<str> = [],
+    canaries: u64 = 0,
+}
+
+pub fn day_back(now: u64, n: i64) -> str { iso_ms((now.to_i64() - n * 86400) * 1000000000)[0..10].clone() }
+
+pub fn security_view(cfg: Config, now: u64) -> SecurityView needs { std.sys.Fs } {
+    let st = load_state(cfg)
+    let hb = sentinel_beat(cfg, now)
+    let v = SecurityView { host: cfg.host.clone(), sentinel_ok: hb.0, last_seen: hb.1.time.clone(), errors: hb.1.errors.clone(), days: st.days.clone(), honeyports: cfg.honeyports.clone() }
+    if cfg.traps.enabled { v.trap_paths = cfg.traps.paths.clone() }
+    for d in st.days {
+        if d.day == day_back(now, 0) { v.ssh_bots_today = d.ssh_bots }
+        if d.day > day_back(now, 7) { v.ssh_bots_week = v.ssh_bots_week + d.ssh_bots }
+        if d.day > day_back(now, 30) { v.ssh_bots_month = v.ssh_bots_month + d.ssh_bots }
+    }
+    v.cases = st.cases.clone()
+    v.cases.sort_by(|a, b| b.last_seen.cmp(a.last_seen))
+    let i = st.logins.len()
+    while i > 0 && v.logins.len() < 50 { i = i - 1; v.logins.push(st.logins[i].clone()) }
+    let cs = try { std.json.decode<CanaryState>(read_or("${cfg.state_dir}/canaries.json", "{}"))? } catch { _ => CanaryState {} }
+    v.canaries = cs.items.len()
+    v
+}

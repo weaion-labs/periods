@@ -1,0 +1,1123 @@
+namespace periods
+
+// The web-editable half of the config: monitors, alert providers, maintenance and display
+// settings, stored as YAML. Log sources, commands and honeyports are NOT here on purpose, so a
+// dashboard login can never make the server run a command.
+
+pub const SECRET_KEPT: str = "__PERIODS_SECRET_UNCHANGED__"
+pub const MAX_YAML_BYTES: u64 = 262144
+pub const MAX_MONITORS: u64 = 200
+pub const MAX_PROVIDERS: u64 = 25
+pub const MAX_WINDOWS: u64 = 50
+pub const RETENTION_DAYS: u64 = 90
+
+@derive(std.Json, std.Eq)
+pub struct DnsOpts {
+    @std.Json(omit_empty) query_name: str = "",
+    @std.Json(omit_empty) query_type: str = "",
+    @std.Json(omit_empty) resolver: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct AlertRule {
+    provider: str = "",
+    failure_threshold: u64 = 0,
+    success_threshold: u64 = 0,
+    send_on_resolved: Option<bool> = .None,
+    @std.Json(omit_empty) cooldown: str = "",
+    @std.Json(omit_empty) description: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Monitor {
+    id: str = "",
+    name: str = "",
+    group: str = "",
+    @std.Json(omit_empty) description: str = "",
+    type: str = "",
+    url: str = "",
+    @std.Json(omit_empty) method: str = "",
+    @std.Json(omit_empty) headers: Option<Map<str, str>> = .None,
+    @std.Json(omit_empty) body: str = "",
+    interval: str = "",
+    timeout: str = "",
+    degraded_threshold_ms: u64 = 0,
+    insecure: bool = false,
+    @std.Json(omit_empty) follow_redirects: Option<bool> = .None,
+    @std.Json(omit_empty) dns: Option<DnsOpts> = .None,
+    conditions: Vec<str> = [],
+    alerts: Vec<AlertRule> = [],
+    tags: Vec<str> = [],
+    paused: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Provider {
+    id: str = "",
+    name: str = "",
+    type: str = "",
+    enabled: bool = false,
+    default: bool = false,
+    url: str = "",
+    token: str = "",
+    username: str = "",
+    password: str = "",
+    chat_id: str = "",
+    topic: str = "",
+    priority: str = "",
+    click_url: str = "",
+    headers: Option<Map<str, str>> = .None,
+    smtp_host: str = "",
+    smtp_port: u64 = 0,
+    smtp_tls: str = "",
+    from: str = "",
+    to: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ProviderView {
+    id: str = "",
+    name: str = "",
+    type: str = "",
+    enabled: bool = false,
+    default: bool = false,
+    configured: bool = false,
+    @std.Json(omit_empty) url: str = "",
+    @std.Json(omit_empty) url_preview: str = "",
+    @std.Json(omit_empty) topic: str = "",
+    @std.Json(omit_empty) priority: str = "",
+    @std.Json(omit_empty) click_url: str = "",
+    @std.Json(omit_empty) chat_id: str = "",
+    has_token: bool = false,
+    @std.Json(omit_empty) smtp_host: str = "",
+    smtp_port: u64 = 0,
+    @std.Json(omit_empty) smtp_tls: str = "",
+    @std.Json(omit_empty) from: str = "",
+    @std.Json(omit_empty) to: Vec<str> = [],
+    @std.Json(omit_empty) username: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Window {
+    id: str = "",
+    name: str = "",
+    @std.Json(omit_empty) description: str = "",
+    start: str = "",
+    end: str = "",
+    @std.Json(omit_empty) days: Vec<str> = [],
+    @std.Json(omit_empty) targets: Vec<str> = [],
+    active: bool = false,
+}
+
+@derive(std.Eq)
+pub struct Fleet {
+    title: str = "Periods",
+    subtitle: str = "Uptime, traffic and security",
+    metrics: bool = true,
+    public_status: bool = false,
+    retention_days: u64 = 90,
+    max_history: u64 = 500,
+    providers: Vec<Provider> = [],
+    windows: Vec<Window> = [],
+    monitors: Vec<Monitor> = [],
+}
+
+@derive(std.Json)
+pub struct Diag {
+    line: u64 = 0,
+    severity: str = "error",
+    @std.Json(omit_empty) path: str = "",
+    message: str = "",
+}
+
+@derive(std.Json)
+pub struct FleetDiff {
+    added_monitors: Vec<str> = [],
+    modified_monitors: Vec<str> = [],
+    removed_monitors: Vec<str> = [],
+    unchanged_monitors: u64 = 0,
+    providers_changed: bool = false,
+    maintenance_changed: bool = false,
+    settings_changed: bool = false,
+}
+
+@derive(std.Json)
+pub struct LintReport {
+    valid: bool = false,
+    errors: Vec<str> = [],
+    warnings: Vec<str> = [],
+    diagnostics: Vec<Diag> = [],
+    monitor_count: u64 = 0,
+    provider_count: u64 = 0,
+    diff: FleetDiff = FleetDiff {},
+}
+
+pub struct Parsed { fleet: Fleet, diags: Vec<Diag> }
+
+// ---------- small helpers ----------
+
+pub fn slugify(raw: str) -> str {
+    let out = ""
+    let dash = false
+    for c in ascii_lower(raw).chars() {
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) {
+            if dash && !out.is_empty() { out.push("-") }
+            dash = false
+            out.push(char_to_str(c))
+        } else { dash = true }
+    }
+    if out.is_empty() { return "monitor" }
+    if out.len() > 80 { return out[0..80].clone() }
+    out
+}
+
+pub fn infer_type(url: str) -> str {
+    let u = ascii_lower(url.trim())
+    if u.starts_with("http://") || u.starts_with("https://") { return "http" }
+    if u.starts_with("ws://") || u.starts_with("wss://") { return "ws" }
+    if u.starts_with("tcp://") { return "tcp" }
+    if u.starts_with("tls://") || u.starts_with("ssl://") { return "tls" }
+    if u.starts_with("dns://") { return "dns" }
+    if u.contains(":") { "tcp" } else { "http" }
+}
+
+pub fn default_conditions(kind: str) -> Vec<str> {
+    if kind == "http" { return ["[STATUS] == 200"] }
+    if kind == "tls" { return ["[CONNECTED] == true", "[CERTIFICATE_EXPIRATION] > 168h"] }
+    if kind == "dns" { return ["[DNS_RCODE] == NOERROR"] }
+    ["[CONNECTED] == true"]
+}
+
+pub fn has_ctl(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return true }; i = i + 1 }
+    false
+}
+
+/// `scheme://user@host:port/path` to its lowercase host.
+pub fn target_host(raw: str) -> str {
+    let s = raw.trim()
+    if find_opt(s, "://") is .Some(i) { s = s[(i + 3)..s.len()].clone() }
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) != 47 && s.byte(end) != 63 && s.byte(end) != 35 { end = end + 1 }
+    s = s[0..end].clone()
+    let at: Option<u64> = try { .Some(std.text.rfind(s, "@")?) } catch { _ => .None }
+    if at is .Some(i) { s = s[(i + 1)..s.len()].clone() }
+    if s.starts_with("[") {
+        if find_opt(s, "]") is .Some(j) { return ascii_lower(s[1..j].clone()) }
+        return ""
+    }
+    if find_opt(s, ":") is .Some(j) { s = s[0..j].clone() }
+    ascii_lower(s)
+}
+
+/// Cloud metadata and link-local addresses are never probed.
+pub fn blocked_ip(ip: str) -> bool {
+    let s = ascii_lower(ip)
+    s.starts_with("169.254.") || s.starts_with("::ffff:169.254.") || s.starts_with("fe8") || s.starts_with("fe9") || s.starts_with("fea") || s.starts_with("feb") || s == "fd00:ec2::254" || s == "0.0.0.0" || s == "::" || s == "100.100.100.200"
+}
+
+pub fn blocked_host(host: str) -> bool {
+    let h = ascii_lower(host)
+    if h.ends_with(".") { h = h[0..(h.len() - 1)].clone() }
+    h.is_empty() || h == "metadata.google.internal" || h == "metadata.goog" || h == "metadata" || h == "instance-data" || blocked_ip(h)
+}
+
+pub fn check_http_url(url: str) fails { Oops } {
+    let u = ascii_lower(url)
+    if !u.starts_with("http://") && !u.starts_with("https://") { fail Oops { msg: "url must start with http:// or https://" } }
+    if has_ctl(url) || url.contains(" ") { fail Oops { msg: "url contains spaces or control characters" } }
+    if blocked_host(target_host(url)) { fail Oops { msg: "that address is not allowed (cloud metadata or link-local)" } }
+}
+
+pub fn header_name_ok(k: str) -> bool {
+    if k.is_empty() || k.len() > 80 { return false }
+    for c in k.chars() {
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+pub fn secret_header(k: str) -> bool {
+    let n = ascii_lower(k)
+    n == "authorization" || n == "proxy-authorization" || n == "cookie" || n.contains("token") || n.contains("secret") || n.contains("key") || n.contains("password")
+}
+
+pub fn mask_headers(h: Option<Map<str, str>>) -> Option<Map<str, str>> {
+    if h is .Some(m) {
+        let out: Map<str, str> = Map.new()
+        for k in m.keys() {
+            let v = m.lookup(k) ?? ""
+            out.insert(k.clone(), if secret_header(k) && !v.is_empty() { SECRET_KEPT.clone() } else { v })
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn unmask_headers(h: Option<Map<str, str>>, old: Option<Map<str, str>>) -> Option<Map<str, str>> {
+    if h is .Some(m) {
+        let out: Map<str, str> = Map.new()
+        for k in m.keys() {
+            let v = m.lookup(k) ?? ""
+            if v == SECRET_KEPT {
+                if old is .Some(o) { if o.lookup(k) is .Some(prev) { out.insert(k.clone(), prev) } }
+            } else { out.insert(k.clone(), v) }
+        }
+        if out.len() == 0 { return .None }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn monitor_public(m: Monitor) -> Monitor {
+    let out = m.clone()
+    out.headers = mask_headers(m.headers)
+    out
+}
+
+pub fn smtp_mode(p: Provider) -> str {
+    let m = ascii_lower(p.smtp_tls.trim())
+    if m == "tls" || m == "ssl" || m == "implicit" { return "tls" }
+    if m == "none" || m == "plain" { return "none" }
+    "starttls"
+}
+
+pub fn smtp_port_of(p: Provider) -> u64 {
+    if p.smtp_port > 0 { return p.smtp_port }
+    let m = smtp_mode(p)
+    if m == "tls" { 465 } else if m == "none" { 25 } else { 587 }
+}
+
+pub fn trim_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") { out = out[0..(out.len() - 1)].clone() }
+    out
+}
+
+pub fn provider_public(p: Provider) -> ProviderView {
+    let v = ProviderView { id: p.id.clone(), name: p.name.clone(), type: p.type.clone(), enabled: p.enabled, default: p.default, priority: p.priority.clone(), click_url: p.click_url.clone(), chat_id: p.chat_id.clone(), topic: p.topic.clone(), has_token: !p.token.is_empty() || !p.password.is_empty(), username: p.username.clone() }
+    if p.type == "email" {
+        v.configured = !p.smtp_host.is_empty() && !p.from.is_empty() && p.to.len() > 0
+        v.smtp_host = p.smtp_host.clone()
+        v.smtp_port = smtp_port_of(p)
+        v.smtp_tls = smtp_mode(p)
+        v.from = p.from.clone()
+        v.to = p.to.clone()
+        if !p.smtp_host.is_empty() { v.url_preview = "${std.text.join(p.to, ", ")} via ${p.smtp_host}:${v.smtp_port}" }
+        return v
+    }
+    if p.type == "ntfy" {
+        v.url = if p.url.is_empty() { "https://ntfy.sh" } else { p.url.clone() }
+        v.url_preview = if p.topic.is_empty() { v.url.clone() } else { "${trim_slash(v.url)}/${p.topic}" }
+        v.configured = !p.topic.is_empty()
+        return v
+    }
+    if !p.url.is_empty() { v.url_preview = "https://${target_host(p.url)}/..." }
+    v.configured = !p.url.is_empty() || (!p.token.is_empty() && !p.chat_id.is_empty())
+    v
+}
+
+// ---------- normalize and validate ----------
+
+pub fn normalize_monitor(mut m: Monitor) fails { Oops } {
+    m.name = m.name.trim()
+    m.url = m.url.trim()
+    if m.name.is_empty() { fail Oops { msg: "monitor name is required" } }
+    if m.url.is_empty() { fail Oops { msg: "monitor \"${m.name}\": url is required" } }
+    m.group = m.group.trim()
+    if m.group.is_empty() { m.group = "Core" }
+    m.type = ascii_lower(m.type.trim())
+    if m.type.is_empty() { m.type = infer_type(m.url) }
+    if m.type == "https" { m.type = "http" }
+    if !(m.type == "http" || m.type == "tcp" || m.type == "tls" || m.type == "dns" || m.type == "ws") {
+        fail Oops { msg: "monitor \"${m.name}\": unsupported type \"${m.type}\" (use http, tcp, tls, dns or ws)" }
+    }
+    if m.type == "http" {
+        let u = ascii_lower(m.url)
+        if !u.contains("://") { m.url = "https://${m.url}" }
+        m.method = if m.method.trim().is_empty() { "GET" } else { ascii_upper(m.method.trim()) }
+    }
+    if m.type == "dns" {
+        let d = (m.dns ?? DnsOpts {}).clone()
+        d.query_type = if d.query_type.trim().is_empty() { "A" } else { ascii_upper(d.query_type.trim()) }
+        if d.query_name.trim().is_empty() { d.query_name = target_host(m.url) }
+        m.dns = .Some(d)
+    }
+    if m.interval.trim().is_empty() { m.interval = "30s" }
+    if m.timeout.trim().is_empty() { m.timeout = "10s" }
+    if m.conditions.len() == 0 { m.conditions = default_conditions(m.type) }
+    m.id = slugify(if m.id.trim().is_empty() { "${m.group}-${m.name}" } else { m.id.clone() })
+    let rules = Vec.new<AlertRule>()
+    for r in m.alerts {
+        let x = r.clone()
+        if x.failure_threshold == 0 { x.failure_threshold = 2 }
+        if x.success_threshold == 0 { x.success_threshold = 1 }
+        if x.send_on_resolved is .None { x.send_on_resolved = .Some(true) }
+        if x.cooldown.is_empty() { x.cooldown = "5m" }
+        rules.push(x)
+    }
+    m.alerts = rules
+}
+
+pub fn validate_monitor(m: Monitor) fails { Oops } {
+    let who = "monitor \"${clip(m.name, 60)}\""
+    if m.name.len() > 120 || has_ctl(m.name) || has_ctl(m.group) || m.group.len() > 80 { fail Oops { msg: "${who}: name or group is too long or has control characters" } }
+    if m.url.len() > 2048 || has_ctl(m.url) { fail Oops { msg: "${who}: url is too long or has control characters" } }
+    let iv = parse_duration_ms(m.interval) ?? fail Oops { msg: "${who}: interval \"${m.interval}\" is not a duration like 30s or 5m" }
+    if iv < 5000.0 { fail Oops { msg: "${who}: interval must be at least 5s" } }
+    let to = parse_duration_ms(m.timeout) ?? fail Oops { msg: "${who}: timeout \"${m.timeout}\" is not a duration like 10s" }
+    if to < 250.0 || to > 30000.0 { fail Oops { msg: "${who}: timeout must be between 250ms and 30s" } }
+    if m.conditions.len() > 20 { fail Oops { msg: "${who}: at most 20 conditions" } }
+    for c in m.conditions { try { cond_validate(c)? } catch { Oops { msg } => fail Oops { msg: "${who}: condition \"${c}\": ${msg}" } } }
+    if m.body.len() > 65536 { fail Oops { msg: "${who}: body is over 64 KiB" } }
+    if m.type == "http" {
+        try { check_http_url(m.url)? } catch { Oops { msg } => fail Oops { msg: "${who}: ${msg}" } }
+        let methods: Vec<str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        if !methods.contains(m.method) { fail Oops { msg: "${who}: unsupported method \"${m.method}\"" } }
+    } else if target_host(m.url).starts_with("-") || target_host(m.url).contains(" ") {
+        fail Oops { msg: "${who}: that is not a host name" }
+    } else if blocked_host(if m.type == "dns" { "ok" } else { target_host(m.url) }) {
+        fail Oops { msg: "${who}: that url is not allowed" }
+    }
+    if m.dns is .Some(d) {
+        let kinds: Vec<str> = ["A", "AAAA", "CNAME", "MX", "TXT", "NS"]
+        if m.type == "dns" && !kinds.contains(d.query_type) { fail Oops { msg: "${who}: unsupported DNS type \"${d.query_type}\"" } }
+        if d.query_name.len() > 253 || has_ctl(d.query_name) || has_ctl(d.resolver) { fail Oops { msg: "${who}: bad DNS name" } }
+    }
+    if m.headers is .Some(h) {
+        if h.len() > 40 { fail Oops { msg: "${who}: too many headers" } }
+        for k in h.keys() {
+            if !header_name_ok(k) || has_ctl(h.lookup(k) ?? "") { fail Oops { msg: "${who}: bad header \"${clip(k, 40)}\"" } }
+        }
+    }
+    if m.tags.len() > 30 { fail Oops { msg: "${who}: too many tags" } }
+}
+
+pub fn email_ok(raw: str) -> bool {
+    let a = bare_address(raw)
+    if a.len() < 3 || a.len() > 254 || has_ctl(raw) || a.contains(" ") || a.contains("<") || a.contains("\"") { return false }
+    let at = find_opt(a, "@") ?? return false
+    at > 0 && at + 1 < a.len()
+}
+
+pub fn bare_address(raw: str) -> str {
+    let s = raw.trim()
+    let a = find_opt(s, "<")
+    let b = find_opt(s, ">")
+    if a is .Some(i) { if b is .Some(j) { if j > i { return s[(i + 1)..j].trim() } } }
+    s
+}
+
+pub fn topic_ok(t: str) -> bool {
+    if t.is_empty() || t.len() > 64 { return false }
+    for c in t.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return false } }
+    true
+}
+
+pub fn validate_provider(p: Provider) fails { Oops } {
+    let who = "alert provider \"${clip(p.id, 40)}\" (${p.type})"
+    if has_ctl(p.name) || has_ctl(p.token) || has_ctl(p.username) || has_ctl(p.password) || has_ctl(p.chat_id) || p.name.len() > 80 { fail Oops { msg: "${who}: a field has control characters or is too long" } }
+    if p.headers is .Some(h) { for k in h.keys() { if !header_name_ok(k) || has_ctl(h.lookup(k) ?? "") { fail Oops { msg: "${who}: bad header" } } } }
+    if p.type == "webhook" || p.type == "discord" || p.type == "slack" {
+        if p.url.is_empty() {
+            if p.enabled { fail Oops { msg: "${who}: url is required when enabled" } }
+        } else if p.url != SECRET_KEPT { try { check_http_url(p.url)? } catch { Oops { msg } => fail Oops { msg: "${who}: ${msg}" } } }
+        return
+    }
+    if p.type == "ntfy" || p.type == "gotify" {
+        if !p.url.is_empty() { try { check_http_url(p.url)? } catch { Oops { msg } => fail Oops { msg: "${who}: ${msg}" } } }
+        if p.type == "ntfy" {
+            if !p.topic.is_empty() && !topic_ok(p.topic) { fail Oops { msg: "${who}: topic must be 1 to 64 letters, digits, dashes or underscores" } }
+            if p.enabled && p.topic.is_empty() { fail Oops { msg: "${who}: topic is required when enabled" } }
+        } else if p.enabled && (p.url.is_empty() || p.token.is_empty()) { fail Oops { msg: "${who}: url and token are required when enabled" } }
+        let prios: Vec<str> = ["", "min", "low", "default", "high", "urgent", "max", "1", "2", "3", "4", "5"]
+        if !prios.contains(ascii_lower(p.priority)) { fail Oops { msg: "${who}: unsupported priority \"${p.priority}\"" } }
+        if !p.click_url.is_empty() { try { check_http_url(p.click_url)? } catch { Oops { msg } => fail Oops { msg: "${who}: click_url: ${msg}" } } }
+        return
+    }
+    if p.type == "telegram" {
+        if p.enabled && (p.token.is_empty() || p.chat_id.is_empty()) { fail Oops { msg: "${who}: token and chat_id are required when enabled" } }
+        for c in p.token.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 58) { fail Oops { msg: "${who}: token has unexpected characters" } } }
+        return
+    }
+    if p.type == "email" {
+        if !p.smtp_host.is_empty() {
+            for c in p.smtp_host.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46) { fail Oops { msg: "${who}: smtp_host must be a bare hostname" } } }
+            if blocked_host(p.smtp_host) { fail Oops { msg: "${who}: smtp_host is not allowed" } }
+        }
+        if p.smtp_port > 65535 { fail Oops { msg: "${who}: smtp_port is out of range" } }
+        if !p.from.is_empty() && !email_ok(p.from) { fail Oops { msg: "${who}: from is not a valid email address" } }
+        if p.to.len() > 20 { fail Oops { msg: "${who}: at most 20 recipients" } }
+        for t in p.to { if !email_ok(t) { fail Oops { msg: "${who}: recipient \"${clip(t, 60)}\" is not a valid email address" } } }
+        if p.enabled && (p.smtp_host.is_empty() || p.from.is_empty() || p.to.len() == 0) { fail Oops { msg: "${who}: smtp_host, from and to are required when enabled" } }
+        if !p.password.is_empty() && p.username.is_empty() { fail Oops { msg: "${who}: username is required when a password is set" } }
+        if !p.username.is_empty() && smtp_mode(p) == "none" { fail Oops { msg: "${who}: refusing to send a password without TLS" } }
+        return
+    }
+    fail Oops { msg: "${who}: unsupported type (use ntfy, gotify, webhook, discord, slack, telegram or email)" }
+}
+
+pub fn hhmm_minutes(s: str) -> Option<u64> {
+    let i = find_opt(s, ":") ?? return .None
+    let h = try { std.num.parse_u64(s[0..i].clone())? } catch { _ => return .None }
+    let m = try { std.num.parse_u64(s[(i + 1)..s.len()].clone())? } catch { _ => return .None }
+    if h > 23 || m > 59 { return .None }
+    .Some(h * 60 + m)
+}
+
+pub fn rfc_ns(s: str) -> Option<i64> {
+    try { let t = std.time.parse_rfc3339(s)?; .Some(t.ns) } catch { _ => .None }
+}
+
+pub fn validate_window(w: Window) fails { Oops } {
+    if w.name.trim().is_empty() { fail Oops { msg: "maintenance name is required" } }
+    if w.name.len() > 120 || has_ctl(w.name) { fail Oops { msg: "maintenance name is too long" } }
+    let both_dates = rfc_ns(w.start).is_some() && rfc_ns(w.end).is_some()
+    let both_times = hhmm_minutes(w.start).is_some() && hhmm_minutes(w.end).is_some()
+    if !both_dates && !both_times { fail Oops { msg: "maintenance \"${w.name}\": start and end must both be HH:MM or both be full timestamps" } }
+}
+
+pub fn window_active(w: Window, now_ns: i64) -> bool {
+    if rfc_ns(w.start) is .Some(a) { if rfc_ns(w.end) is .Some(b) { return now_ns >= a && now_ns < b } }
+    let now = std.time.utc(std.time.Timestamp { ns: now_ns })
+    let cur = now.time.hour.to_u64() * 60 + now.time.minute.to_u64()
+    let s = hhmm_minutes(w.start) ?? return false
+    let e = hhmm_minutes(w.end) ?? return false
+    if w.days.len() > 0 {
+        let today = ascii_lower(std.time.weekday_short(std.time.weekday(now.date)))
+        let hit = false
+        for d in w.days { if ascii_lower(d.trim()).starts_with(today) { hit = true } }
+        if !hit { return false }
+    }
+    if s <= e { cur >= s && cur < e } else { cur >= s || cur < e }
+}
+
+pub fn in_maintenance(f: Fleet, m: Monitor, now_ns: i64) -> bool {
+    for w in f.windows {
+        if !window_active(w, now_ns) { continue }
+        for t in w.targets {
+            if t == "*" || t == m.id { return true }
+            if t.starts_with("group:") && ascii_lower(t[6..t.len()].clone()) == ascii_lower(m.group) { return true }
+        }
+    }
+    false
+}
+
+// ---------- YAML in ----------
+
+pub fn y_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    if doc.is_null(id) && doc.scalar_style(id) is .Plain { return "" }
+    std.text.from_utf8_lossy(doc.as_bytes(id))
+}
+
+/// Line of `key` inside item `idx` of the list at `section` (dotted for one nested level).
+pub fn yaml_line(raw: str, section: str, idx: Option<u64>, key: str) -> u64 {
+    let parts = section.split(".")
+    let n: u64 = 0
+    let depth: u64 = 0
+    let sec_line: u64 = 0
+    let item_indent: Option<u64> = .None
+    let item: u64 = 0
+    let in_item = false
+    let item_line: u64 = 0
+    for line in raw.lines() {
+        n = n + 1
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let ind: u64 = 0
+        while ind < line.len() && line.byte(ind) == 32 { ind = ind + 1 }
+        if depth < parts.len() {
+            if t.starts_with("${parts[depth]}:") && (depth > 0 || ind == 0) { depth = depth + 1; sec_line = n }
+            continue
+        }
+        if ind == 0 && !t.starts_with("-") { break }
+        if idx is .Some(want) {
+            if t.starts_with("- ") || t == "-" {
+                let base = item_indent ?? ind
+                item_indent = .Some(base)
+                if ind == base {
+                    if in_item { break }
+                    if item == want { in_item = true; item_line = n }
+                    item = item + 1
+                }
+            }
+            if in_item {
+                let body = if t.starts_with("- ") { t[2..t.len()].trim() } else { t.clone() }
+                if !key.is_empty() && body.starts_with("${key}:") { return n }
+            }
+        } else if t.starts_with("${key}:") { return n }
+    }
+    if item_line > 0 { item_line } else { sec_line }
+}
+
+pub struct YCtx { raw: str, diags: Vec<Diag>, section: str, idx: Option<u64> }
+
+pub fn YCtx.bad(mut c: YCtx, key: str, msg: str) {
+    let path = c.section.clone()
+    if c.idx is .Some(i) { path.push("[${i}]") }
+    if !key.is_empty() { if !path.is_empty() { path.push(".") }; path.push(key) }
+    let line = if c.section.is_empty() { yaml_top_line(c.raw, key) } else { yaml_line(c.raw, c.section, c.idx, key) }
+    c.diags.push(Diag { line: line, severity: "error", path: path, message: msg.clone() })
+}
+
+pub fn yaml_top_line(raw: str, key: str) -> u64 {
+    let n: u64 = 0
+    for line in raw.lines() { n = n + 1; if line.starts_with("${key}:") { return n } }
+    0
+}
+
+pub fn y_scalar(doc: yaml.Doc, id: yaml.NodeId, key: str, mut c: YCtx) -> str {
+    if !(doc.kind(id) is .Scalar) { c.bad(key, "${key} must be a single value"); return "" }
+    y_text(doc, id)
+}
+
+pub fn y_bool(doc: yaml.Doc, id: yaml.NodeId, key: str, mut c: YCtx) -> bool {
+    let t = ascii_lower(y_scalar(doc, id, key, mut c))
+    if t == "true" || t == "yes" || t == "on" { return true }
+    if !(t == "false" || t == "no" || t == "off" || t.is_empty()) { c.bad(key, "${key} must be true or false") }
+    false
+}
+
+pub fn y_u64(doc: yaml.Doc, id: yaml.NodeId, key: str, mut c: YCtx) -> u64 {
+    let t = y_scalar(doc, id, key, mut c)
+    if t.is_empty() { return 0 }
+    try { std.num.parse_u64(t)? } catch { _ => { c.bad(key, "${key} must be a whole number"); 0 } }
+}
+
+pub fn y_list(doc: yaml.Doc, id: yaml.NodeId, key: str, mut c: YCtx) -> Vec<str> {
+    let out = Vec.new<str>()
+    if doc.kind(id) is .Seq {
+        let i: u64 = 0
+        while i < doc.child_count(id) {
+            if doc.at(id, i) is .Some(k) { out.push(y_scalar(doc, k, key, mut c)) }
+            i = i + 1
+        }
+    } else if !(doc.kind(id) is .Scalar && y_text(doc, id).is_empty()) { c.bad(key, "${key} must be a list") }
+    out
+}
+
+pub fn y_map(doc: yaml.Doc, id: yaml.NodeId, key: str, mut c: YCtx) -> Option<Map<str, str>> {
+    if doc.kind(id) is .Map {
+        let out: Map<str, str> = Map.new()
+        let i: u64 = 0
+        while i < doc.pair_count(id) {
+            if doc.at(id, i * 2) is .Some(k) { if doc.at(id, i * 2 + 1) is .Some(v) { out.insert(y_text(doc, k), y_scalar(doc, v, key, mut c)) } }
+            i = i + 1
+        }
+        if out.len() == 0 { return .None }
+        return .Some(out)
+    }
+    if !(doc.kind(id) is .Scalar && y_text(doc, id).is_empty()) { c.bad(key, "${key} must be a map") }
+    .None
+}
+
+pub fn y_unknown(mut c: YCtx, key: str, place: str) { c.bad(key, "unknown key \"${clip(key, 60)}\" in ${place}") }
+
+/// Key/value node pairs of a mapping.
+pub fn y_pairs(doc: yaml.Doc, id: yaml.NodeId, what: str, mut c: YCtx) -> Vec<(str, yaml.NodeId)> {
+    let out = Vec.new<(str, yaml.NodeId)>()
+    if !(doc.kind(id) is .Map) {
+        if !(doc.kind(id) is .Scalar && y_text(doc, id).is_empty()) { c.bad("", "${what} must be a map of keys") }
+        return out
+    }
+    let i: u64 = 0
+    while i < doc.pair_count(id) {
+        if doc.at(id, i * 2) is .Some(k) { if doc.at(id, i * 2 + 1) is .Some(v) { out.push((y_text(doc, k), v)) } }
+        i = i + 1
+    }
+    out
+}
+
+pub fn y_items(doc: yaml.Doc, id: yaml.NodeId, what: str, mut c: YCtx) -> Vec<yaml.NodeId> {
+    let out = Vec.new<yaml.NodeId>()
+    if doc.kind(id) is .Seq {
+        let i: u64 = 0
+        while i < doc.child_count(id) { if doc.at(id, i) is .Some(k) { out.push(k) }; i = i + 1 }
+    } else if !(doc.kind(id) is .Scalar && y_text(doc, id).is_empty()) { c.bad("", "${what} must be a list") }
+    out
+}
+
+pub fn y_monitor(doc: yaml.Doc, id: yaml.NodeId, mut c: YCtx) -> Monitor {
+    let m = Monitor {}
+    for p in y_pairs(doc, id, "a monitor", mut c) {
+        let k = p.0.clone()
+        let v = p.1
+        if k == "id" { m.id = y_scalar(doc, v, k, mut c) }
+        else if k == "name" { m.name = y_scalar(doc, v, k, mut c) }
+        else if k == "group" { m.group = y_scalar(doc, v, k, mut c) }
+        else if k == "description" { m.description = y_scalar(doc, v, k, mut c) }
+        else if k == "type" { m.type = y_scalar(doc, v, k, mut c) }
+        else if k == "url" { m.url = y_scalar(doc, v, k, mut c) }
+        else if k == "method" { m.method = y_scalar(doc, v, k, mut c) }
+        else if k == "headers" { m.headers = y_map(doc, v, k, mut c) }
+        else if k == "body" { m.body = y_scalar(doc, v, k, mut c) }
+        else if k == "interval" { m.interval = y_scalar(doc, v, k, mut c) }
+        else if k == "timeout" { m.timeout = y_scalar(doc, v, k, mut c) }
+        else if k == "degraded_threshold_ms" { m.degraded_threshold_ms = y_u64(doc, v, k, mut c) }
+        else if k == "insecure" { m.insecure = y_bool(doc, v, k, mut c) }
+        else if k == "follow_redirects" { m.follow_redirects = .Some(y_bool(doc, v, k, mut c)) }
+        else if k == "paused" { m.paused = y_bool(doc, v, k, mut c) }
+        else if k == "conditions" { m.conditions = y_list(doc, v, k, mut c) }
+        else if k == "tags" { m.tags = y_list(doc, v, k, mut c) }
+        else if k == "dns" {
+            let d = DnsOpts {}
+            for q in y_pairs(doc, v, "dns", mut c) {
+                if q.0 == "query_name" { d.query_name = y_scalar(doc, q.1, q.0, mut c) }
+                else if q.0 == "query_type" { d.query_type = y_scalar(doc, q.1, q.0, mut c) }
+                else if q.0 == "resolver" { d.resolver = y_scalar(doc, q.1, q.0, mut c) }
+                else { y_unknown(mut c, q.0, "dns") }
+            }
+            m.dns = .Some(d)
+        }
+        else if k == "alerts" {
+            for it in y_items(doc, v, "alerts", mut c) {
+                let r = AlertRule {}
+                for q in y_pairs(doc, it, "an alert rule", mut c) {
+                    if q.0 == "provider" { r.provider = y_scalar(doc, q.1, q.0, mut c) }
+                    else if q.0 == "failure_threshold" { r.failure_threshold = y_u64(doc, q.1, q.0, mut c) }
+                    else if q.0 == "success_threshold" { r.success_threshold = y_u64(doc, q.1, q.0, mut c) }
+                    else if q.0 == "send_on_resolved" { r.send_on_resolved = .Some(y_bool(doc, q.1, q.0, mut c)) }
+                    else if q.0 == "cooldown" { r.cooldown = y_scalar(doc, q.1, q.0, mut c) }
+                    else if q.0 == "description" { r.description = y_scalar(doc, q.1, q.0, mut c) }
+                    else { y_unknown(mut c, q.0, "an alert rule") }
+                }
+                m.alerts.push(r)
+            }
+        }
+        else { y_unknown(mut c, k, "a monitor") }
+    }
+    m
+}
+
+pub fn y_provider(doc: yaml.Doc, id: yaml.NodeId, mut c: YCtx) -> Provider {
+    let m = Provider {}
+    for p in y_pairs(doc, id, "an alert provider", mut c) {
+        let k = p.0.clone()
+        let v = p.1
+        if k == "id" { m.id = y_scalar(doc, v, k, mut c) }
+        else if k == "name" { m.name = y_scalar(doc, v, k, mut c) }
+        else if k == "type" { m.type = y_scalar(doc, v, k, mut c) }
+        else if k == "enabled" { m.enabled = y_bool(doc, v, k, mut c) }
+        else if k == "default" { m.default = y_bool(doc, v, k, mut c) }
+        else if k == "url" { m.url = y_scalar(doc, v, k, mut c) }
+        else if k == "token" { m.token = y_scalar(doc, v, k, mut c) }
+        else if k == "username" { m.username = y_scalar(doc, v, k, mut c) }
+        else if k == "password" { m.password = y_scalar(doc, v, k, mut c) }
+        else if k == "chat_id" { m.chat_id = y_scalar(doc, v, k, mut c) }
+        else if k == "topic" { m.topic = y_scalar(doc, v, k, mut c) }
+        else if k == "priority" { m.priority = y_scalar(doc, v, k, mut c) }
+        else if k == "click_url" { m.click_url = y_scalar(doc, v, k, mut c) }
+        else if k == "headers" { m.headers = y_map(doc, v, k, mut c) }
+        else if k == "smtp_host" { m.smtp_host = y_scalar(doc, v, k, mut c) }
+        else if k == "smtp_port" { m.smtp_port = y_u64(doc, v, k, mut c) }
+        else if k == "smtp_tls" { m.smtp_tls = y_scalar(doc, v, k, mut c) }
+        else if k == "from" { m.from = y_scalar(doc, v, k, mut c) }
+        else if k == "to" { m.to = y_list(doc, v, k, mut c) }
+        else { y_unknown(mut c, k, "an alert provider") }
+    }
+    m
+}
+
+pub fn y_window(doc: yaml.Doc, id: yaml.NodeId, mut c: YCtx) -> Window {
+    let m = Window {}
+    for p in y_pairs(doc, id, "a maintenance window", mut c) {
+        let k = p.0.clone()
+        let v = p.1
+        if k == "id" { m.id = y_scalar(doc, v, k, mut c) }
+        else if k == "name" { m.name = y_scalar(doc, v, k, mut c) }
+        else if k == "description" { m.description = y_scalar(doc, v, k, mut c) }
+        else if k == "start" { m.start = y_scalar(doc, v, k, mut c) }
+        else if k == "end" { m.end = y_scalar(doc, v, k, mut c) }
+        else if k == "days" { m.days = y_list(doc, v, k, mut c) }
+        else if k == "targets" { m.targets = y_list(doc, v, k, mut c) }
+        else { y_unknown(mut c, k, "a maintenance window") }
+    }
+    m
+}
+
+pub fn y_has_alias(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if doc.kind(id) is .Alias { return true }
+    let i: u64 = 0
+    let n = if doc.kind(id) is .Map { doc.pair_count(id) * 2 } else if doc.kind(id) is .Seq { doc.child_count(id) } else { 0 }
+    while i < n { if doc.at(id, i) is .Some(k) { if y_has_alias(doc, k) { return true } }; i = i + 1 }
+    false
+}
+
+pub fn y_section_err(mut c: YCtx, section: str, idx: u64, msg: str, keys: Vec<str>) {
+    c.section = section.clone()
+    c.idx = .Some(idx)
+    let low = ascii_lower(msg)
+    let field = ""
+    // The names in quotes are user text, so only look after them.
+    let from: u64 = try { std.text.rfind(low, "\":")? } catch { _ => 0 }
+    let tail = low[from..low.len()].clone()
+    for k in keys { if field.is_empty() && tail.contains(k) { field = k.clone() } }
+    if field == "condition" { field = "conditions" }
+    if field == "recipient" { field = "to" }
+    c.bad(field, msg)
+}
+
+/// Parses, normalizes and validates. The fleet is only usable when no diagnostic is an error.
+pub fn parse_fleet(raw: str) -> Parsed {
+    let f = Fleet {}
+    let c = YCtx { raw: raw.clone(), diags: [], section: "", idx: .None }
+    if raw.trim().is_empty() { c.bad("", "the YAML is empty"); return Parsed { fleet: f, diags: c.diags.clone() } }
+    if raw.len() > MAX_YAML_BYTES { c.bad("", "the YAML is over 256 KiB"); return Parsed { fleet: f, diags: c.diags.clone() } }
+    let doc = try { yaml.Doc.parse_with(raw, yaml.Options { max_depth: 16, max_nodes: 60000, max_alias_expansions: 0, max_input_bytes: MAX_YAML_BYTES, allow_duplicate_keys: false })? } catch { e => {
+        c.diags.push(Diag { line: e.line, severity: "error", path: "", message: "syntax: ${e.msg}" })
+        return Parsed { fleet: f, diags: c.diags.clone() }
+    } }
+    let root = doc.root_id() ?? { c.bad("", "the YAML is empty"); return Parsed { fleet: f, diags: c.diags.clone() } }
+    if y_has_alias(doc, root) { c.bad("", "YAML aliases are not allowed here"); return Parsed { fleet: f, diags: c.diags.clone() } }
+    for p in y_pairs(doc, root, "the config", mut c) {
+        let k = p.0.clone()
+        c.section = k.clone()
+        c.idx = .None
+        if k == "server" {
+            for q in y_pairs(doc, p.1, "server", mut c) {
+                if q.0 == "title" { f.title = y_scalar(doc, q.1, q.0, mut c) }
+                else if q.0 == "subtitle" { f.subtitle = y_scalar(doc, q.1, q.0, mut c) }
+                else if q.0 == "metrics" { f.metrics = y_bool(doc, q.1, q.0, mut c) }
+                else if q.0 == "public_status" { f.public_status = y_bool(doc, q.1, q.0, mut c) }
+                else if !(q.0 == "host" || q.0 == "port") { y_unknown(mut c, q.0, "server") }
+            }
+        } else if k == "storage" {
+            for q in y_pairs(doc, p.1, "storage", mut c) {
+                if q.0 == "retention_days" { f.retention_days = y_u64(doc, q.1, q.0, mut c) }
+                else if q.0 == "max_history_per_endpoint" { f.max_history = y_u64(doc, q.1, q.0, mut c) }
+                else if !(q.0 == "type" || q.0 == "path") { y_unknown(mut c, q.0, "storage") }
+            }
+        } else if k == "alerting" {
+            for q in y_pairs(doc, p.1, "alerting", mut c) {
+                if q.0 == "providers" {
+                    c.section = "alerting.providers"
+                    let i: u64 = 0
+                    for it in y_items(doc, q.1, "providers", mut c) { c.idx = .Some(i); f.providers.push(y_provider(doc, it, mut c)); i = i + 1 }
+                } else { y_unknown(mut c, q.0, "alerting") }
+            }
+        } else if k == "maintenance" {
+            let i: u64 = 0
+            for it in y_items(doc, p.1, "maintenance", mut c) { c.idx = .Some(i); f.windows.push(y_window(doc, it, mut c)); i = i + 1 }
+        } else if k == "monitors" {
+            let i: u64 = 0
+            for it in y_items(doc, p.1, "monitors", mut c) { c.idx = .Some(i); f.monitors.push(y_monitor(doc, it, mut c)); i = i + 1 }
+        } else if k == "security" {
+            c.section = ""
+            c.bad(k, "security settings are not editable here (they come from the service environment)")
+        } else { c.section = ""; y_unknown(mut c, k, "the top level") }
+    }
+    normalize_fleet(mut f, mut c)
+    Parsed { fleet: f, diags: c.diags.clone() }
+}
+
+pub fn normalize_fleet(mut f: Fleet, mut c: YCtx) {
+    c.section = "server"
+    c.idx = .None
+    f.title = f.title.trim()
+    if f.title.is_empty() { f.title = "Periods" }
+    if f.title.len() > 80 || has_ctl(f.title) { c.bad("title", "title is limited to 80 characters") }
+    if f.subtitle.len() > 160 || has_ctl(f.subtitle) { c.bad("subtitle", "subtitle is limited to 160 characters") }
+    c.section = "storage"
+    if f.retention_days == 0 || f.retention_days > RETENTION_DAYS { f.retention_days = RETENTION_DAYS }
+    if f.max_history < 50 { f.max_history = 500 }
+    if f.max_history > 2000 { f.max_history = 2000 }
+    c.section = "monitors"
+    if f.monitors.len() > MAX_MONITORS { c.bad("", "at most ${MAX_MONITORS} monitors") }
+    if f.providers.len() > MAX_PROVIDERS { c.section = "alerting.providers"; c.bad("", "at most ${MAX_PROVIDERS} alert providers") }
+    if f.windows.len() > MAX_WINDOWS { c.section = "maintenance"; c.bad("", "at most ${MAX_WINDOWS} maintenance windows") }
+    let mkeys: Vec<str> = ["interval", "timeout", "condition", "method", "header", "type", "url", "name"]
+    let seen: Map<str, u64> = Map.new()
+    let mons = Vec.new<Monitor>()
+    let i: u64 = 0
+    for src in f.monitors {
+        let m = src.clone()
+        try { normalize_monitor(mut m)?; validate_monitor(m)? } catch { Oops { msg } => y_section_err(mut c, "monitors", i, msg, mkeys) }
+        let base = m.id.clone()
+        let n: u64 = 2
+        while seen.contains(m.id) { m.id = "${base}-${n}"; n = n + 1 }
+        seen.insert(m.id.clone(), i)
+        mons.push(m)
+        i = i + 1
+    }
+    f.monitors = mons
+    let pkeys: Vec<str> = ["smtp_host", "smtp_port", "click_url", "chat_id", "priority", "topic", "recipient", "from", "username", "token", "type", "url"]
+    let provs = Vec.new<Provider>()
+    let pseen: Map<str, u64> = Map.new()
+    i = 0
+    for src in f.providers {
+        let p = src.clone()
+        normalize_provider(mut p)
+        try { validate_provider(p)? } catch { Oops { msg } => y_section_err(mut c, "alerting.providers", i, msg, pkeys) }
+        if pseen.contains(p.id) { y_section_err(mut c, "alerting.providers", i, "duplicate provider id \"${p.id}\"", ["id"]) }
+        pseen.insert(p.id.clone(), i)
+        provs.push(p)
+        i = i + 1
+    }
+    f.providers = provs
+    let wins = Vec.new<Window>()
+    i = 0
+    for src in f.windows {
+        let w = src.clone()
+        if w.id.trim().is_empty() { w.id = slugify("maint-${w.name}-${i + 1}") } else { w.id = slugify(w.id) }
+        if w.targets.len() == 0 { w.targets = ["*"] }
+        w.active = false
+        try { validate_window(w)? } catch { Oops { msg } => y_section_err(mut c, "maintenance", i, msg, ["start", "name"]) }
+        wins.push(w)
+        i = i + 1
+    }
+    f.windows = wins
+}
+
+pub fn normalize_provider(mut p: Provider) {
+    p.type = ascii_lower(p.type.trim())
+    p.name = p.name.trim()
+    if p.name.is_empty() { p.name = ascii_upper(p.type) }
+    p.id = slugify(if p.id.trim().is_empty() { "${p.type}-${p.name}" } else { p.id.clone() })
+    p.url = p.url.trim()
+    p.smtp_host = p.smtp_host.trim()
+    p.from = p.from.trim()
+    let to = Vec.new<str>()
+    for t in p.to { for x in t.split(",") { let y = x.trim(); if !y.is_empty() { to.push(y) } } }
+    p.to = to
+}
+
+/// Puts back secrets the editor only saw as a placeholder.
+pub fn restore_secrets(mut next: Fleet, old: Fleet) {
+    let provs = Vec.new<Provider>()
+    for src in next.providers {
+        let p = src.clone()
+        let prev = Provider {}
+        for o in old.providers { if o.id == p.id { prev = o.clone() } }
+        if p.token == SECRET_KEPT { p.token = prev.token.clone() }
+        if p.password == SECRET_KEPT { p.password = prev.password.clone() }
+        if p.url == SECRET_KEPT { p.url = prev.url.clone() }
+        p.headers = unmask_headers(p.headers, prev.headers)
+        provs.push(p)
+    }
+    next.providers = provs
+    let mons = Vec.new<Monitor>()
+    for src in next.monitors {
+        let m = src.clone()
+        let prev: Option<Map<str, str>> = .None
+        for o in old.monitors { if o.id == m.id { prev = o.headers.clone() } }
+        m.headers = unmask_headers(m.headers, prev)
+        mons.push(m)
+    }
+    next.monitors = mons
+}
+
+// ---------- YAML out ----------
+
+pub fn yq(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    if has_ctl(s) { return std.json.encode(s) }
+    let first = s.byte(0)
+    let plain = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 47
+    let i: u64 = 0
+    while plain && i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 32 || c == 45 || c == 95 || c == 46 || c == 47 || c == 64 || c == 43 || c == 37 || c == 61 || c == 58
+        if !ok { plain = false }
+        i = i + 1
+    }
+    if plain && (s.contains(": ") || s.ends_with(":") || s.ends_with(" ")) { plain = false }
+    let low = ascii_lower(s)
+    let words: Vec<str> = ["true", "false", "null", "yes", "no", "on", "off", "y", "n"]
+    if words.contains(low) { plain = false }
+    if plain { return s.clone() }
+    "'${s.replace("'", "''")}'"
+}
+
+/// Durations and clock times like 30s or 02:00 start with a digit; quote only the clock ones.
+pub fn yq_dur(s: str) -> str { if parse_duration_ms(s).is_some() && !s.contains(".") { s.clone() } else { yq(s) } }
+
+pub fn y_kv(mut o: str, ind: str, k: str, v: str) { if !v.is_empty() { o.push("${ind}${k}: ${yq(v)}\n") } }
+
+pub fn y_seq(mut o: str, ind: str, k: str, xs: Vec<str>) {
+    if xs.len() == 0 { return }
+    o.push("${ind}${k}:\n")
+    for x in xs { o.push("${ind}  - ${yq(x)}\n") }
+}
+
+pub fn y_hdrs(mut o: str, ind: str, h: Option<Map<str, str>>) {
+    if h is .Some(m) {
+        if m.len() == 0 { return }
+        o.push("${ind}headers:\n")
+        for k in m.keys() { o.push("${ind}  ${yq(k)}: ${yq(m.lookup(k) ?? "")}\n") }
+    }
+}
+
+pub fn fleet_yaml(f: Fleet, redact: bool) -> str {
+    let o = "server:\n"
+    o.push("  title: ${yq(f.title)}\n  subtitle: ${yq(f.subtitle)}\n  metrics: ${f.metrics}\n  public_status: ${f.public_status}\n")
+    o.push("storage:\n  retention_days: ${f.retention_days}\n  max_history_per_endpoint: ${f.max_history}\n")
+    if f.providers.len() > 0 {
+        o.push("alerting:\n  providers:\n")
+        for p in f.providers {
+            let i = "      "
+            o.push("    - id: ${yq(p.id)}\n")
+            y_kv(mut o, i, "name", p.name)
+            y_kv(mut o, i, "type", p.type)
+            o.push("${i}enabled: ${p.enabled}\n")
+            if p.default { o.push("${i}default: true\n") }
+            let hide_url = redact && !p.url.is_empty() && (p.type == "webhook" || p.type == "discord" || p.type == "slack")
+            y_kv(mut o, i, "url", if hide_url { SECRET_KEPT.clone() } else { p.url.clone() })
+            y_kv(mut o, i, "token", if redact && !p.token.is_empty() { SECRET_KEPT.clone() } else { p.token.clone() })
+            y_kv(mut o, i, "username", p.username)
+            y_kv(mut o, i, "password", if redact && !p.password.is_empty() { SECRET_KEPT.clone() } else { p.password.clone() })
+            y_kv(mut o, i, "chat_id", p.chat_id)
+            y_kv(mut o, i, "topic", p.topic)
+            y_kv(mut o, i, "priority", p.priority)
+            y_kv(mut o, i, "click_url", p.click_url)
+            y_hdrs(mut o, i, if redact { mask_headers(p.headers) } else { p.headers.clone() })
+            y_kv(mut o, i, "smtp_host", p.smtp_host)
+            if p.smtp_port > 0 { o.push("${i}smtp_port: ${p.smtp_port}\n") }
+            y_kv(mut o, i, "smtp_tls", p.smtp_tls)
+            y_kv(mut o, i, "from", p.from)
+            y_seq(mut o, i, "to", p.to)
+        }
+    }
+    if f.windows.len() > 0 {
+        o.push("maintenance:\n")
+        for w in f.windows {
+            o.push("  - id: ${yq(w.id)}\n")
+            y_kv(mut o, "    ", "name", w.name)
+            y_kv(mut o, "    ", "description", w.description)
+            y_kv(mut o, "    ", "start", w.start)
+            y_kv(mut o, "    ", "end", w.end)
+            y_seq(mut o, "    ", "days", w.days)
+            y_seq(mut o, "    ", "targets", w.targets)
+        }
+    }
+    if f.monitors.len() == 0 { o.push("monitors: []\n"); return o }
+    o.push("monitors:\n")
+    for m in f.monitors {
+        let i = "    "
+        o.push("  - id: ${yq(m.id)}\n")
+        y_kv(mut o, i, "name", m.name)
+        y_kv(mut o, i, "group", m.group)
+        y_kv(mut o, i, "description", m.description)
+        y_kv(mut o, i, "type", m.type)
+        y_kv(mut o, i, "url", m.url)
+        y_kv(mut o, i, "method", m.method)
+        y_hdrs(mut o, i, if redact { mask_headers(m.headers) } else { m.headers.clone() })
+        y_kv(mut o, i, "body", m.body)
+        o.push("${i}interval: ${yq_dur(m.interval)}\n${i}timeout: ${yq_dur(m.timeout)}\n")
+        if m.degraded_threshold_ms > 0 { o.push("${i}degraded_threshold_ms: ${m.degraded_threshold_ms}\n") }
+        if m.insecure { o.push("${i}insecure: true\n") }
+        if m.follow_redirects is .Some(fr) { o.push("${i}follow_redirects: ${fr}\n") }
+        if m.dns is .Some(d) {
+            o.push("${i}dns:\n")
+            y_kv(mut o, "      ", "query_name", d.query_name)
+            y_kv(mut o, "      ", "query_type", d.query_type)
+            y_kv(mut o, "      ", "resolver", d.resolver)
+        }
+        y_seq(mut o, i, "conditions", m.conditions)
+        if m.alerts.len() > 0 {
+            o.push("${i}alerts:\n")
+            for r in m.alerts {
+                o.push("      - provider: ${yq(r.provider)}\n        failure_threshold: ${r.failure_threshold}\n        success_threshold: ${r.success_threshold}\n        send_on_resolved: ${r.send_on_resolved ?? true}\n")
+                if !r.cooldown.is_empty() { o.push("        cooldown: ${yq_dur(r.cooldown)}\n") }
+                y_kv(mut o, "        ", "description", r.description)
+            }
+        }
+        y_seq(mut o, i, "tags", m.tags)
+        if m.paused { o.push("${i}paused: true\n") }
+    }
+    o
+}
+
+pub fn text_hash(s: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))[0..16].clone() }
+
+pub fn fleet_revision(f: Fleet) -> str { text_hash(fleet_yaml(f, false)) }
+
+pub fn fleet_diff(old: Fleet, next: Fleet) -> FleetDiff {
+    let d = FleetDiff {}
+    for m in next.monitors {
+        let found = false
+        for o in old.monitors {
+            if o.id == m.id { found = true; if o == m { d.unchanged_monitors = d.unchanged_monitors + 1 } else { d.modified_monitors.push(m.name.clone()) } }
+        }
+        if !found { d.added_monitors.push(m.name.clone()) }
+    }
+    for o in old.monitors {
+        let found = false
+        for m in next.monitors { if m.id == o.id { found = true } }
+        if !found { d.removed_monitors.push(o.name.clone()) }
+    }
+    d.providers_changed = !(old.providers == next.providers)
+    d.maintenance_changed = !(old.windows == next.windows)
+    d.settings_changed = old.title != next.title || old.subtitle != next.subtitle || old.metrics != next.metrics || old.public_status != next.public_status || old.retention_days != next.retention_days || old.max_history != next.max_history
+    d
+}
+
+pub fn diff_summary(d: FleetDiff) -> str {
+    let parts = Vec.new<str>()
+    if d.added_monitors.len() > 0 { parts.push("+${d.added_monitors.len()} monitor") }
+    if d.modified_monitors.len() > 0 { parts.push("~${d.modified_monitors.len()} modified") }
+    if d.removed_monitors.len() > 0 { parts.push("-${d.removed_monitors.len()} removed") }
+    if d.providers_changed { parts.push("alerts updated") }
+    if d.maintenance_changed { parts.push("maintenance updated") }
+    if d.settings_changed { parts.push("settings updated") }
+    if parts.len() == 0 { return "config saved" }
+    std.text.join(parts, ", ")
+}
+
+pub fn lint_report(raw: str, current: Fleet) -> (LintReport, Fleet) {
+    let p = parse_fleet(raw)
+    let next = p.fleet.clone()
+    restore_secrets(mut next, current)
+    let diags = p.diags.clone()
+    for x in next.providers { if x.url == SECRET_KEPT || x.token == SECRET_KEPT || x.password == SECRET_KEPT { diags.push(Diag { line: yaml_top_line(raw, "alerting"), severity: "error", path: "alerting.providers", message: "alert provider \"${clip(x.id, 40)}\" is new here, so its hidden values must be typed in" }) } }
+    let r = LintReport { diagnostics: diags.clone(), monitor_count: next.monitors.len(), provider_count: next.providers.len(), diff: fleet_diff(current, next) }
+    for d in diags { r.errors.push(if d.line > 0 { "line ${d.line}: ${d.message}" } else { d.message.clone() }) }
+    if next.monitors.len() == 0 && diags.len() == 0 {
+        r.warnings.push("no monitors defined")
+        r.diagnostics.push(Diag { line: yaml_top_line(raw, "monitors"), severity: "warning", path: "monitors", message: "no monitors defined" })
+    }
+    r.valid = diags.len() == 0
+    (r, next)
+}
+
+test "fleet yaml round trip" {
+    let raw = "server:\n  host: 127.0.0.1\n  port: 3000\n  title: 'It''s: ok'\nstorage:\n  type: sqlite\n  retention_days: 30\nalerting:\n  providers:\n    - id: ntfy\n      name: Ntfy\n      type: ntfy\n      enabled: true\n      default: true\n      url: https://n.example.com\n      topic: abc\n      token: tk_1\nmonitors:\n  - name: One Two\n    group: Client\n    url: example.com\n    interval: 5m\n    headers:\n      Authorization: Bearer x\n    conditions:\n      - '[STATUS] == 200'\n  - name: \"123\"\n    type: tcp\n    url: tcp://example.com:22\n    paused: true\n"
+    let p = parse_fleet(raw)
+    assert p.diags.len() == 0
+    assert p.fleet.title == "It's: ok"
+    assert p.fleet.monitors[0].id == "client-one-two"
+    assert p.fleet.monitors[0].url == "https://example.com"
+    assert p.fleet.monitors[1].name == "123"
+    let again = parse_fleet(fleet_yaml(p.fleet, false))
+    assert again.diags.len() == 0
+    assert again.fleet == p.fleet
+    let safe = fleet_yaml(p.fleet, true)
+    assert !safe.contains("tk_1")
+    assert !safe.contains("Bearer x")
+    let r = lint_report(safe, p.fleet)
+    assert r.0.valid
+    assert r.1 == p.fleet
+    assert r.0.diff.unchanged_monitors == 2
+    assert !r.0.diff.providers_changed
+}
+
+test "fleet yaml points at the bad line" {
+    let raw = "monitors:\n  - name: A\n    url: https://a.example\n  - name: B\n    url: https://b.example\n    intervall: 5m\n  - name: C\n    url: https://c.example\n    interval: 1s\n"
+    let p = parse_fleet(raw)
+    assert p.diags.len() == 2
+    assert p.diags[0].line == 6
+    assert p.diags[1].line == 9
+    assert parse_fleet("a: &x [1]\nb: *x\n").diags.len() > 0
+    assert parse_fleet("monitors: [\n").diags.len() > 0
+    assert parse_fleet("monitors:\n  - name: M\n    url: http://169.254.169.254/latest\n").diags.len() == 1
+}
+
+test "maintenance windows" {
+    let w = Window { name: "n", start: "23:00", end: "01:00", targets: ["group:core"] }
+    let day: i64 = 86400000000000
+    assert window_active(w, day * 20000 + 1800000000000)
+    assert !window_active(w, day * 20000 + day / 2)
+    let f = Fleet { windows: [w] }
+    assert in_maintenance(f, Monitor { id: "a", group: "Core" }, day * 20000)
+    assert !in_maintenance(f, Monitor { id: "a", group: "Other" }, day * 20000)
+}

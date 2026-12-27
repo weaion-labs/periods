@@ -1,0 +1,226 @@
+namespace periods
+
+// Alert delivery for monitors and for the sentinel. Everything goes out through curl_run, so
+// tokens stay out of the process list and message text can't change the request.
+
+@derive(std.Json)
+pub struct RuleState { fails: u64 = 0, oks: u64 = 0, triggered: bool = false, last_sent: u64 = 0 }
+
+pub struct Notice {
+    event: str = "triggered",
+    title: str = "",
+    message: str = "",
+    name: str = "",
+    group: str = "",
+    target: str = "",
+    latency_ms: u64 = 0,
+    severity: str = "high",
+}
+
+pub fn one_line(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c < 32 || c == 127 { out.push(" ") } else { out.push(char_to_str(c)) } }
+    out
+}
+
+/// This process's environment as `KEY=VALUE` lines.
+pub fn environment() -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for e in read_or("/proc/self/environ", "").split("\0") { if e.contains("=") { out.push(e.clone()) } }
+    out
+}
+
+/// Expands a value that is exactly `$${NAME}` from the environment, except the dashboard's own login.
+pub fn secret_value(v: str) -> str needs { std.sys.Fs } {
+    if !v.starts_with("$${") || !v.ends_with("}") { return v.clone() }
+    let name = v[2..(v.len() - 1)].clone()
+    if name.starts_with("PERIODS_WEB") || name.starts_with("SENTHIL_WEB") { return "" }
+    for e in environment() { if e.starts_with("${name}=") { return e[(name.len() + 1)..e.len()].clone() } }
+    ""
+}
+
+pub fn js(s: str) -> str { std.json.encode(s) }
+
+pub fn post_json(root: str, url: str, body: str, headers: str) -> (u64, str) needs { Io } {
+    try { check_http_url(url)? } catch { Oops { msg } => return (0, msg) }
+    let o = "url = ${cq(url)}\nproto = \"=http,https\"\nheader = \"Content-Type: application/json\"\nuser-agent = \"Periods/1.0\"\n${headers}data-raw = ${cq(body)}\n"
+    http_verdict(curl_run(root, o, 10000))
+}
+
+pub fn http_verdict(c: CurlRun) -> (u64, str) {
+    if blocked_ip(c.ip) { return (0, "that address is not allowed") }
+    if c.code == 0 { return (0, if c.err.is_empty() { "no response" } else { c.err.clone() }) }
+    if c.code >= 300 { return (c.code, "returned HTTP ${c.code}") }
+    (c.code, "")
+}
+
+pub fn extra_headers(h: Option<Map<str, str>>) -> str {
+    let o = ""
+    if h is .Some(m) { for k in m.keys() { if header_name_ok(k) { o.push("header = ${cq("${k}: ${one_line(m.lookup(k) ?? "")}")}\n") } } }
+    o
+}
+
+pub fn ntfy_priority(p: Provider, n: Notice) -> str {
+    let set = ascii_lower(p.priority.trim())
+    if !set.is_empty() && n.event == "triggered" { return set }
+    if n.event == "resolved" { return "default" }
+    if n.event == "test" { return "low" }
+    if n.severity == "critical" { "urgent" } else { "high" }
+}
+
+/// Sends one notice. Returns the HTTP status (0 when there is none) and an error, empty on success.
+pub fn send_notice(root: str, p: Provider, n: Notice) -> (u64, str) needs { Io } {
+    let url = secret_value(p.url)
+    let title = one_line(clip(n.title, 200))
+    let color: u64 = if n.event == "triggered" { 15079755 } else if n.event == "resolved" { 3649896 } else { 10066329 }
+    if p.type == "ntfy" {
+        let topic = secret_value(p.topic)
+        if !topic_ok(topic) { return (0, "ntfy topic is missing or invalid") }
+        let base = if url.is_empty() { "https://ntfy.sh" } else { trim_slash(url) }
+        try { check_http_url(base)? } catch { Oops { msg } => return (0, msg) }
+        let tags = if n.event == "triggered" { "rotating_light" } else if n.event == "resolved" { "white_check_mark" } else { "bell" }
+        let o = "url = ${cq("${base}/${topic}")}\nproto = \"=http,https\"\nuser-agent = \"Periods/1.0\"\nheader = ${cq("Title: ${title}")}\nheader = \"Priority: ${ntfy_priority(p, n)}\"\nheader = \"Tags: ${tags}\"\n"
+        if !p.click_url.is_empty() { o.push("header = ${cq("Click: ${one_line(p.click_url)}")}\n") }
+        let token = secret_value(p.token)
+        if !token.is_empty() { o.push("header = ${cq("Authorization: Bearer ${one_line(token)}")}\n") }
+        else if !p.username.is_empty() { o.push("user = ${cq("${p.username}:${secret_value(p.password)}")}\n") }
+        o.push(extra_headers(p.headers))
+        o.push("data-raw = ${cq(clip(n.message, 3500))}\n")
+        return http_verdict(curl_run(root, o, 10000))
+    }
+    if p.type == "gotify" {
+        let prio: u64 = if n.event != "triggered" { 3 } else if n.severity == "critical" { 9 } else { 7 }
+        return post_json(root, "${trim_slash(url)}/message", "{\"title\":${js(title)},\"message\":${js(n.message)},\"priority\":${prio}}", "header = ${cq("X-Gotify-Key: ${one_line(secret_value(p.token))}")}\n")
+    }
+    if p.type == "webhook" {
+        return post_json(root, url, "{\"source\":\"periods\",\"event\":${js(n.event)},\"title\":${js(title)},\"message\":${js(n.message)},\"severity\":${js(n.severity)},\"monitor\":{\"name\":${js(n.name)},\"group\":${js(n.group)},\"url\":${js(n.target)}},\"latency_ms\":${n.latency_ms}}", extra_headers(p.headers))
+    }
+    if p.type == "discord" {
+        return post_json(root, url, "{\"username\":\"Periods\",\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{\"title\":${js(title)},\"description\":${js(clip(n.message, 1800))},\"color\":${color},\"fields\":[{\"name\":\"Group\",\"value\":${js(if n.group.is_empty() { "-" } else { n.group.clone() })},\"inline\":true},{\"name\":\"Latency\",\"value\":\"${n.latency_ms}ms\",\"inline\":true}]}]}", "")
+    }
+    if p.type == "slack" {
+        return post_json(root, url, "{\"attachments\":[{\"color\":\"${if n.event == "resolved" { "#37b168" } else { "#e6194b" }}\",\"title\":${js(title)},\"text\":${js(clip(n.message, 1800))}}]}", "")
+    }
+    if p.type == "telegram" {
+        let token = secret_value(p.token)
+        if token.is_empty() || p.chat_id.is_empty() { return (0, "telegram token and chat_id are required") }
+        return post_json(root, "https://api.telegram.org/bot${token}/sendMessage", "{\"chat_id\":${js(secret_value(p.chat_id))},\"text\":${js(clip("${title}\n${n.message}", 3500))}}", "")
+    }
+    if p.type == "email" { return (0, send_email(root, p, title, n.message)) }
+    (0, "unsupported provider type \"${p.type}\"")
+}
+
+pub fn send_email(root: str, p: Provider, subject: str, body: str) -> str needs { Io } {
+    try { validate_provider(p)? } catch { Oops { msg } => return msg }
+    let from = bare_address(p.from)
+    let now = now_ns()
+    let day = std.time.utc(std.time.Timestamp { ns: now })
+    let msg = "From: ${one_line(p.from)}\r\nTo: ${one_line(std.text.join(p.to, ", "))}\r\nSubject: =?utf-8?B?${std.enc.base64_str(std.bytes.of_str(subject), .Standard)}?=\r\nDate: ${std.time.format_civil(day, "%a, %d %b %Y %H:%M:%S")} +0000\r\nMessage-ID: <${rand_hex(12)}@periods.local>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let b64 = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let i: u64 = 0
+    while i < b64.len() { let e = std.num.min(i + 76, b64.len()); msg.push(b64[i..e]); msg.push("\r\n"); i = e }
+    let path = "${root}/tmp/mail-${rand_hex(12)}.eml"
+    let _ = try { ensure_dir("${root}/tmp")? } catch { _ => () }
+    if !save_json(path, msg) { return "could not write a temporary file" }
+    let mode = smtp_mode(p)
+    let o = "url = ${cq("${if mode == "tls" { "smtps" } else { "smtp" }}://${p.smtp_host}:${smtp_port_of(p)}")}\nupload-file = ${cq(path)}\nmail-from = ${cq(from)}\n"
+    for t in p.to { o.push("mail-rcpt = ${cq(bare_address(t))}\n") }
+    if mode == "starttls" { o.push("ssl-reqd\n") }
+    if !p.username.is_empty() { o.push("user = ${cq("${p.username}:${secret_value(p.password)}")}\n") }
+    let c = curl_run(root, o, 20000)
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    if c.exit == 0 && c.started { "" } else { if c.err.is_empty() { "email was not accepted" } else { c.err.clone() } }
+}
+
+pub fn deliver(root: str, p: Provider, m: Monitor, r: ProbeResult, event: str, message: str) -> AlertEvent needs { Io } {
+    let head = if event == "triggered" { "DOWN" } else if event == "resolved" { "UP" } else { "TEST" }
+    let n = Notice { event: event.clone(), title: "Periods ${head}: ${m.name}", message: message.clone(), name: m.name.clone(), group: m.group.clone(), target: m.url.clone(), latency_ms: r.duration_ms }
+    let got = send_notice(root, p, n)
+    let now = now_ns()
+    let ev = AlertEvent { id: rand_hex(8), monitor_id: m.id.clone(), monitor_name: m.name.clone(), provider_id: p.id.clone(), provider_type: p.type.clone(), event_type: event.clone(), success: got.1.is_empty(), status_code: got.0, message: message.clone(), error: got.1.clone(), timestamp: iso_ms(now) }
+    save_alert_event(root, ev, now)
+    ev
+}
+
+pub fn alert_message(m: Monitor, r: ProbeResult, event: str, note: str) -> str {
+    if event == "resolved" { return "${m.name} (${m.group}) is back up, answered in ${r.duration_ms}ms." }
+    let why = Vec.new<str>()
+    for e in r.errors { why.push(e.clone()) }
+    if why.len() == 0 { for c in failed_conditions(r) { why.push(c.clone()) } }
+    let detail = if why.len() == 0 { "health check failed" } else { clip(std.text.join(why, "; "), 600) }
+    if note.is_empty() { "${m.name} (${m.group}) is down: ${detail}" } else { "${m.name} (${m.group}) is down: ${note} [${detail}]" }
+}
+
+pub fn find_provider(f: Fleet, want: str) -> Option<Provider> {
+    for p in f.providers { if p.id == want { return .Some(p.clone()) } }
+    for p in f.providers { if p.enabled && p.type == ascii_lower(want) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Moves every rule of a monitor on by one result and returns what to send now.
+pub fn due_alerts(root: str, m: Monitor, rules: Vec<AlertRule>, ok: bool, now: u64) -> Vec<(u64, str)> needs { std.sys.Fs } {
+    let out = Vec.new<(u64, str)>()
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return out }
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "${root}/rules.json"
+    let before = read_or(path, "{}")
+    let states = try { std.json.decode<Map<str, RuleState>>(before)? } catch { _ => Map.new() }
+    let i: u64 = 0
+    for rule in rules {
+        let key = "${m.id}::${rule.provider}::${i}"
+        let s = states.lookup(key) ?? RuleState {}
+        if !ok {
+            s.fails = s.fails + 1
+            s.oks = 0
+            let wait = duration_ms_or(rule.cooldown, 300000) / 1000
+            if !s.triggered && s.fails >= rule.failure_threshold && now >= s.last_sent + wait {
+                s.triggered = true
+                s.last_sent = now
+                out.push((i, "triggered"))
+            }
+        } else {
+            s.oks = s.oks + 1
+            s.fails = 0
+            if s.triggered && s.oks >= rule.success_threshold {
+                s.triggered = false
+                if rule.send_on_resolved ?? true { out.push((i, "resolved")) }
+            }
+        }
+        if s.triggered || s.fails > 0 || s.last_sent + 86400 > now { states.insert(key.clone(), s) } else { let _ = states.remove(key) }
+        i = i + 1
+    }
+    let after = std.json.encode(states)
+    if after != before { let _ = save_json(path, after) }
+    out
+}
+
+/// Applies thresholds and cooldowns, then sends what is due.
+pub fn process_alerts(root: str, f: Fleet, m: Monitor, r: ProbeResult) needs { Io } {
+    let rules = m.alerts.clone()
+    if rules.len() == 0 {
+        for p in f.providers { if p.enabled && p.default { rules.push(AlertRule { provider: p.id.clone(), failure_threshold: 3, success_threshold: 1, send_on_resolved: .Some(true), cooldown: "5m" }) } }
+    }
+    if rules.len() == 0 { return }
+    for d in due_alerts(root, m, rules, r.success, now_seconds()) {
+        let rule = rules[d.0].clone()
+        if find_provider(f, rule.provider) is .Some(p) {
+            if p.enabled { let _ = deliver(root, p, m, r, d.1, alert_message(m, r, d.1, rule.description)) }
+        }
+    }
+}
+
+// ---------- sentinel channels ----------
+
+pub fn channel_provider(ch: ChannelCfg) -> Provider {
+    Provider { id: ch.name.clone(), name: ch.name.clone(), type: ch.kind.clone(), enabled: true, url: ch.url.clone(), topic: ch.topic.clone(), token: ch.token.clone(), chat_id: ch.topic.clone(), username: ch.username.clone(), password: ch.token.clone(), from: ch.from_addr.clone(), to: ch.to_addrs.clone(), smtp_host: if ch.kind == "email" { split_target(ch.url, "").0 } else { "" }, smtp_port: if ch.kind == "email" { parse_u64_safe(split_target(ch.url, "0").1) } else { 0 }, smtp_tls: if ch.url.starts_with("smtps") { "tls" } else { "starttls" } }
+}
+
+pub fn alert_notice(a: Alert, prefix: str) -> Notice {
+    let body = "${a.summary}\n"
+    let i: u64 = 0
+    for e in a.evidence { if i < 3 { body.push("${clip(e, 300)}\n") }; i = i + 1 }
+    i = 0
+    for s in a.recommended_next_steps { if i < 2 { body.push("- ${s}\n") }; i = i + 1 }
+    let p = if prefix.is_empty() { "Periods" } else { prefix.clone() }
+    Notice { event: "triggered", title: "${p} ${ascii_upper(a.severity)}: ${a.title}", message: body, name: a.title.clone(), group: a.host.clone(), target: a.host.clone(), severity: a.severity.clone() }
+}

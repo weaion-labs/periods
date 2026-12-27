@@ -1,0 +1,467 @@
+namespace periods
+
+// Monitor history on disk. Each monitor owns a folder with a short raw history, hourly and daily
+// rollups (kept 90 days) and a ready-made JSON fragment the overview can serve without decoding.
+
+pub const DAY_NS: i64 = 86400000000000
+pub const EVENT_LOG_MAX: u64 = 2097152
+
+@derive(std.Json)
+pub struct Bucket { t: u64 = 0, n: u64 = 0, ok: u64 = 0 }
+
+@derive(std.Json)
+pub struct Roll {
+    hours: Vec<Bucket> = [],
+    days: Vec<Bucket> = [],
+    lat: Vec<u64> = [],
+    recent: Vec<u64> = [],
+}
+
+@derive(std.Json)
+pub struct Stats {
+    total_checks: u64 = 0,
+    failed_checks: u64 = 0,
+    uptime_1h: f64 = 100.0,
+    uptime_24h: f64 = 100.0,
+    uptime_7d: f64 = 100.0,
+    uptime_30d: f64 = 100.0,
+    uptime_90d: f64 = 100.0,
+    avg_latency_ms: f64 = 0.0,
+    min_latency_ms: u64 = 0,
+    max_latency_ms: u64 = 0,
+    p50_latency_ms: u64 = 0,
+    p95_latency_ms: u64 = 0,
+    p99_latency_ms: u64 = 0,
+}
+
+/// One line of raw history: what the charts and the probe log need, nothing more.
+@derive(std.Json)
+pub struct Hist {
+    id: str = "",
+    timestamp: str = "",
+    status: str = "",
+    success: bool = false,
+    status_code: u64 = 0,
+    duration_ms: u64 = 0,
+    protocol: str = "",
+    @std.Json(omit_empty) errors: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ViewMeta {
+    status: str = "pending",
+    success: bool = false,
+    ms: u64 = 0,
+    up24: f64 = 100.0,
+    avg: f64 = 0.0,
+    checks: u64 = 0,
+    cert_days: f64 = 0.0,
+    ts: str = "",
+}
+
+@derive(std.Json)
+pub struct Incident {
+    id: str = "",
+    monitor_id: str = "",
+    monitor_name: str = "",
+    group: str = "",
+    status: str = "open",
+    severity: str = "critical",
+    started_at: str = "",
+    @std.Json(omit_empty) resolved_at: str = "",
+    duration_seconds: u64 = 0,
+    failure_count: u64 = 0,
+    summary: str = "",
+    @std.Json(omit_empty) failed_conditions: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct AlertEvent {
+    id: str = "",
+    monitor_id: str = "",
+    monitor_name: str = "",
+    provider_id: str = "",
+    provider_type: str = "",
+    event_type: str = "",
+    success: bool = false,
+    status_code: u64 = 0,
+    message: str = "",
+    @std.Json(omit_empty) error: str = "",
+    timestamp: str = "",
+}
+
+pub fn mon_dir(root: str, id: str) -> str { "${root}/monitors/${slugify(id)}" }
+
+pub fn append_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.set_file_mode(fd, 384u32)? } catch { _ => () }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { _ => 0 } }
+
+pub fn save_json(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { write_private(path, std.bytes.of_str(text))?; true } catch { _ => false }
+}
+
+/// Last `n` lines of a file, reading only its tail.
+pub fn tail_lines(path: str, n: u64, max_bytes: u64) -> Vec<str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try { std.sys.Fs.size(fd)? } catch { _ => 0 }
+    let from = if size > max_bytes { size - max_bytes } else { 0 }
+    let buf = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_at(fd, from, size - from, mut buf)? } catch { _ => 0 }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let all = Vec.new<str>()
+    let first = from > 0
+    for line in text.split("\n") {
+        if first { first = false; continue }
+        if !line.is_empty() { all.push(line.clone()) }
+    }
+    if all.len() > n { all.slice(all.len() - n, all.len()) } else { all }
+}
+
+pub fn pct(ok: u64, n: u64) -> f64 { if n == 0 { 100.0 } else { round2(ok.to_f64() / n.to_f64() * 100.0) } }
+
+pub fn bump(mut v: Vec<Bucket>, t: u64, ok: bool, keep: u64) {
+    let last = if v.len() > 0 { v[v.len() - 1].t } else { 0 }
+    if v.len() == 0 || last < t { v.push(Bucket { t: t }) }
+    let at = v.len() - 1
+    v[at].n = v[at].n + 1
+    if ok { v[at].ok = v[at].ok + 1 }
+    let cut = if t > keep { t - keep } else { 0 }
+    let drop: u64 = 0
+    while drop < v.len() && v[drop].t <= cut { drop = drop + 1 }
+    if drop > 0 { v = v.slice(drop, v.len()) }
+}
+
+pub fn sum_since(v: Vec<Bucket>, after: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let ok: u64 = 0
+    for b in v { if b.t > after { n = n + b.n; ok = ok + b.ok } }
+    (ok, n)
+}
+
+pub fn back(t: u64, n: u64) -> u64 { if t > n { t - n } else { 0 } }
+
+pub fn roll_add(mut r: Roll, now_sec: u64, ok: bool, ms: u64, max_history: u64) {
+    bump(mut r.hours, now_sec / 3600, ok, 192)
+    bump(mut r.days, now_sec / 86400, ok, RETENTION_DAYS)
+    if ms > 0 { r.lat.push(ms) }
+    if r.lat.len() > max_history { r.lat = r.lat.slice(r.lat.len() - max_history, r.lat.len()) }
+    r.recent.push(now_sec * 2 + (if ok { 1 } else { 0 }))
+    let drop: u64 = 0
+    while drop < r.recent.len() && r.recent[drop] / 2 + 3600 < now_sec { drop = drop + 1 }
+    if r.recent.len() - drop > 800 { drop = r.recent.len() - 800 }
+    if drop > 0 { r.recent = r.recent.slice(drop, r.recent.len()) }
+}
+
+pub fn quantile(sorted: Vec<u64>, p: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    let i = (sorted.len() * p + 99) / 100
+    sorted[std.num.min(if i > 0 { i - 1 } else { 0 }, sorted.len() - 1)]
+}
+
+pub fn roll_stats(r: Roll, now_sec: u64) -> Stats {
+    let s = Stats {}
+    let h = now_sec / 3600
+    let d = now_sec / 86400
+    let all = sum_since(r.days, 0)
+    s.total_checks = all.1
+    s.failed_checks = all.1 - all.0
+    let ok1: u64 = 0
+    let n1: u64 = 0
+    for x in r.recent { if x / 2 + 3600 >= now_sec { n1 = n1 + 1; ok1 = ok1 + x % 2 } }
+    s.uptime_1h = pct(ok1, n1)
+    let a = sum_since(r.hours, back(h, 24))
+    s.uptime_24h = pct(a.0, a.1)
+    let b = sum_since(r.hours, back(h, 168))
+    s.uptime_7d = pct(b.0, b.1)
+    let c = sum_since(r.days, back(d, 30))
+    s.uptime_30d = pct(c.0, c.1)
+    s.uptime_90d = pct(all.0, all.1)
+    if r.lat.len() > 0 {
+        let v = r.lat.clone()
+        v.sort()
+        let sum: u64 = 0
+        for x in v { sum = sum + x }
+        s.avg_latency_ms = round1(sum.to_f64() / v.len().to_f64())
+        s.min_latency_ms = v[0]
+        s.max_latency_ms = v[v.len() - 1]
+        s.p50_latency_ms = quantile(v, 50)
+        s.p95_latency_ms = quantile(v, 95)
+        s.p99_latency_ms = quantile(v, 99)
+    }
+    s
+}
+
+pub fn load_roll(dir: str) -> Roll needs { std.sys.Fs } {
+    try { std.json.decode<Roll>(read_or("${dir}/roll.json", "{}"))? } catch { _ => Roll {} }
+}
+
+pub fn hist_line(r: ProbeResult) -> str {
+    std.json.encode(Hist { id: r.id.clone(), timestamp: r.timestamp.clone(), status: r.status.clone(), success: r.success, status_code: r.status_code, duration_ms: r.duration_ms, protocol: r.protocol.clone(), errors: r.errors.clone() })
+}
+
+/// Saves one result and refreshes the monitor's rollups and overview fragment.
+pub fn record_result(root: str, r: ProbeResult, max_history: u64, now_sec: u64) -> Stats needs { std.sys.Fs } {
+    let dir = mon_dir(root, r.monitor_id)
+    let _ = try { ensure_dir(dir)? } catch { _ => () }
+    let hist = "${dir}/history.jsonl"
+    let _ = try { append_private(hist, "${hist_line(r)}\n")? } catch { _ => () }
+    if file_size(hist) > max_history * 400 {
+        let kept = std.text.join(tail_lines(hist, max_history, max_history * 400), "\n")
+        kept.push("\n")
+        let _ = save_json(hist, kept)
+    }
+    let roll = load_roll(dir)
+    if r.status != "maintenance" {
+        roll_add(mut roll, now_sec, r.success, r.duration_ms, max_history)
+        let _ = save_json("${dir}/roll.json", std.json.encode(roll))
+    }
+    let stats = roll_stats(roll, now_sec)
+    let days = if r.tls is .Some(t) { t.expiry_days } else { 0.0 }
+    let meta = ViewMeta { status: r.status.clone(), success: r.success, ms: r.duration_ms, up24: stats.uptime_24h, avg: stats.avg_latency_ms, checks: stats.total_checks, cert_days: days, ts: r.timestamp.clone() }
+    let view = std.json.encode(meta)
+    view.push("\n${std.json.encode(r)}\n[${std.text.join(tail_lines(hist, 48, 40000), ",")}]\n${std.json.encode(stats)}")
+    let _ = save_json("${dir}/view", view)
+    stats
+}
+
+/// What the overview needs about a monitor, already encoded.
+pub struct View { meta: ViewMeta = ViewMeta {}, latest: str = "", history: str = "[]", stats: str = "" }
+
+pub fn load_view(root: str, id: str) -> View needs { std.sys.Fs } {
+    let v = View { stats: std.json.encode(Stats {}) }
+    let p = read_or("${mon_dir(root, id)}/view", "").split("\n")
+    if p.len() < 4 { return v }
+    v.meta = try { std.json.decode<ViewMeta>(p[0])? } catch { _ => return v }
+    v.latest = p[1].clone()
+    v.history = p[2].clone()
+    v.stats = p[3].clone()
+    v
+}
+
+pub fn drop_monitor(root: str, id: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(mon_dir(root, id))? } catch { _ => () }
+}
+
+// ---------- live events ----------
+
+pub fn emit(root: str, kind: str, payload: str, now: i64) needs { std.sys.Fs } {
+    let path = "${root}/events.log"
+    if file_size(path) > EVENT_LOG_MAX { let _ = save_json(path, "") }
+    let _ = try { append_private(path, "${kind}\t{\"type\":\"${kind}\",\"timestamp\":\"${iso_ms(now)}\",\"payload\":${payload}}\n")? } catch { _ => () }
+}
+
+// ---------- incidents ----------
+
+pub fn load_incidents(root: str) -> Vec<Incident> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<Incident>>(read_or("${root}/incidents.json", "[]"))? } catch { _ => [] }
+}
+
+pub fn save_incidents(root: str, list: Vec<Incident>, now: i64) needs { std.sys.Fs } {
+    let keep = Vec.new<Incident>()
+    let cut = iso_ms(now - DAY_NS * RETENTION_DAYS.to_i64())
+    let closed: u64 = 0
+    let open = Vec.new<str>()
+    for i in list {
+        if i.status != "open" { closed = closed + 1; if closed > 500 || i.started_at < cut { continue } } else { open.push(i.monitor_id.clone()) }
+        keep.push(i.clone())
+    }
+    let _ = save_json("${root}/incidents.json", std.json.encode(keep))
+    let _ = save_json("${root}/open.json", std.json.encode(open))
+}
+
+pub fn seconds_between(a: str, now: i64) -> u64 {
+    if rfc_ns(a) is .Some(s) { if now > s { return ((now - s) / 1000000000).to_u64() } }
+    0
+}
+
+pub fn failure_summary(r: ProbeResult) -> str {
+    if r.errors.len() > 0 { return clip(r.errors[0], 300) }
+    for c in r.condition_results { if !c.success { return "Condition failed: ${c.condition} (observed: ${c.actual})" } }
+    "Health probe failed"
+}
+
+/// Opens, updates or resolves the monitor's incident. Returns the incident JSON when it changed.
+pub fn track_incident(root: str, m: Monitor, r: ProbeResult, now: i64) -> str needs { Io } {
+    let nid = rand_hex(8)
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return "" }
+    defer std.sys.Fs.close_quiet(move lock)
+    let open_ids = try { std.json.decode<Vec<str>>(read_or("${root}/open.json", "[]"))? } catch { _ => [] }
+    if r.success && !open_ids.contains(m.id) { return "" }
+    let list = load_incidents(root)
+    let out = Vec.new<Incident>()
+    let changed = ""
+    for src in list {
+        let i = src.clone()
+        if i.monitor_id == m.id && i.status == "open" {
+            i.duration_seconds = seconds_between(i.started_at, now)
+            if r.success {
+                i.status = "resolved"
+                i.resolved_at = iso_ms(now)
+                if i.duration_seconds == 0 { i.duration_seconds = 1 }
+            } else {
+                i.failure_count = i.failure_count + 1
+                i.summary = failure_summary(r)
+                i.failed_conditions = failed_conditions(r)
+            }
+            changed = std.json.encode(i)
+        }
+        out.push(i)
+    }
+    if !r.success && changed.is_empty() {
+        let i = Incident { id: nid.clone(), monitor_id: m.id.clone(), monitor_name: m.name.clone(), group: m.group.clone(), started_at: r.timestamp.clone(), failure_count: 1, summary: failure_summary(r), failed_conditions: failed_conditions(r) }
+        changed = std.json.encode(i)
+        let next: Vec<Incident> = [i]
+        for x in out { next.push(x.clone()) }
+        out = next
+    }
+    save_incidents(root, out, now)
+    changed
+
+}
+
+pub fn failed_conditions(r: ProbeResult) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in r.condition_results { if !c.success { out.push("${c.condition} (got ${if c.actual.is_empty() { c.error.clone() } else { c.actual.clone() }})") } }
+    out
+}
+
+pub fn resolve_incident(root: str, id: str, now: i64) -> str needs { std.sys.Fs } {
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return "" }
+    defer std.sys.Fs.close_quiet(move lock)
+    let out = Vec.new<Incident>()
+    let hit = ""
+    for src in load_incidents(root) {
+        let i = src.clone()
+        if i.id == id && i.status == "open" {
+            i.status = "resolved"
+            i.resolved_at = iso_ms(now)
+            i.duration_seconds = std.num.max(seconds_between(i.started_at, now), 1)
+            hit = std.json.encode(i)
+        } else if i.id == id { hit = std.json.encode(i) }
+        out.push(i)
+    }
+    if !hit.is_empty() { save_incidents(root, out, now) }
+    hit
+
+}
+
+pub fn clear_incidents(root: str, all: bool, now: i64) -> u64 needs { std.sys.Fs } {
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return 0 }
+    defer std.sys.Fs.close_quiet(move lock)
+    let out = Vec.new<Incident>()
+    let gone: u64 = 0
+    for i in load_incidents(root) { if all || i.status != "open" { gone = gone + 1 } else { out.push(i.clone()) } }
+    save_incidents(root, out, now)
+    gone
+
+}
+
+// ---------- alert log ----------
+
+pub fn load_alert_events(root: str) -> Vec<AlertEvent> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<AlertEvent>>(read_or("${root}/alert-events.json", "[]"))? } catch { _ => [] }
+}
+
+pub fn store_alert_event(root: str, ev: AlertEvent, now: i64) needs { std.sys.Fs } {
+    let lock = try { hold("${root}/store.lock")? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move lock)
+    let next: Vec<AlertEvent> = [ev.clone()]
+    let cut = iso_ms(now - DAY_NS * RETENTION_DAYS.to_i64())
+    for e in load_alert_events(root) { if next.len() < 200 && e.timestamp >= cut { next.push(e.clone()) } }
+    let _ = save_json("${root}/alert-events.json", std.json.encode(next))
+}
+
+pub fn save_alert_event(root: str, ev: AlertEvent, now: i64) needs { std.sys.Fs } {
+    store_alert_event(root, ev, now)
+    emit(root, "alert", std.json.encode(ev), now)
+}
+
+// ---------- retention ----------
+
+/// The first `20YY-MM-DD` in a log line, or the day of its `ts=` epoch.
+pub fn line_day(line: str) -> str {
+    let i: u64 = 0
+    while i + 10 <= line.len() {
+        if line.byte(i) == 50 && line.byte(i + 1) == 48 && line.byte(i + 4) == 45 && line.byte(i + 7) == 45 { return line[i..(i + 10)].clone() }
+        i = i + 1
+        if i > 400 { break }
+    }
+    if find_opt(line, "ts=") is .Some(at) {
+        let end = at + 3
+        while end < line.len() && line.byte(end) >= 48 && line.byte(end) <= 57 { end = end + 1 }
+        let sec = parse_u64_safe(line[(at + 3)..end].clone())
+        if sec > 1000000000 && sec < 9000000000 { return iso_ms(sec.to_i64() * 1000000000)[0..10].clone() }
+    }
+    ""
+}
+
+/// Drops log lines older than the retention window.
+pub fn prune_log(path: str, cutoff_day: str) needs { std.sys.Fs } {
+    if file_size(path) == 0 || file_size(path) > MAX_LOG_BYTES * 2 { return }
+    let raw = read_or(path, "")
+    let out = ""
+    let dropped = false
+    for line in raw.split("\n") {
+        if line.is_empty() { continue }
+        let d = line_day(line)
+        if !d.is_empty() && d < cutoff_day { dropped = true } else { out.push(line); out.push("\n") }
+    }
+    if dropped { let _ = save_json(path, out) }
+}
+
+pub fn prune_store(root: str, now: i64) needs { std.sys.Fs } {
+    let cutoff = iso_ms(now - DAY_NS * RETENTION_DAYS.to_i64())[0..10].clone()
+    // Live event logs are read by position, so only their rotated copies are rewritten.
+    for name in ["alerts.jsonl", "alerts.jsonl.1", "alerts-log.jsonl", "alerts-log.jsonl.1", "honey-events.jsonl.1", "webtrap-events.jsonl.1", "canary-events.jsonl.1"] { prune_log("${root}/${name}", cutoff) }
+    // Leftover option files from a killed process.
+    for dir in ["${root}/tmp", "${root}/monitor/tmp"] {
+        let left = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+        for e in left {
+            let p = "${dir}/${e.name}"
+            let old = try { now - std.sys.Fs.stat(p)?.modified.ns > 600000000000 } catch { _ => false }
+            if old { let _ = try { std.sys.Fs.remove(p)? } catch { _ => () } }
+        }
+    }
+}
+
+/// Data of monitors that left the config more than a week ago.
+pub fn prune_monitors(root: str, keep: Vec<str>, now: i64) needs { std.sys.Fs } {
+    let dirs = try { std.sys.Fs.list("${root}/monitors")? } catch { _ => [] }
+    for e in dirs {
+        if keep.contains(e.name) { continue }
+        let p = "${root}/monitors/${e.name}"
+        let old = try { now - std.sys.Fs.stat("${p}/view")?.modified.ns > DAY_NS * 7 } catch { _ => false }
+        if old { let _ = try { std.sys.Fs.remove_tree(p)? } catch { _ => () } }
+    }
+}
+
+pub fn monitor_root(cfg: Config) -> str { "${cfg.state_dir}/monitor" }
+
+test "rollups and percentiles" {
+    let r = Roll {}
+    let t: u64 = 1800000000
+    let i: u64 = 0
+    while i < 100 { roll_add(mut r, t + i * 60, i % 10 != 0, i + 1, 500); i = i + 1 }
+    let s = roll_stats(r, t + 5940)
+    assert s.total_checks == 100
+    assert s.failed_checks == 10
+    assert s.uptime_24h == 90.0
+    assert s.p50_latency_ms == 50
+    assert s.p95_latency_ms == 95
+    assert s.min_latency_ms == 1
+    assert s.max_latency_ms == 100
+    roll_add(mut r, t + 86400 * 120, true, 5, 500)
+    assert roll_stats(r, t + 86400 * 120).total_checks == 1
+}
+
+test "log line dates" {
+    assert line_day("{\"time\":\"2026-10-01T00:00:00Z\"}") == "2026-10-01"
+    assert line_day("honeyport ip=1.2.3.4 ts=1800000000") == "2027-01-15"
+    assert line_day("nothing") == ""
+}

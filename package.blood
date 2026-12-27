@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "periods.main"
     ffi: Ffi {}
-    deps: [Dep { name: "yaml", source: .Blood }]
+    deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "regex", source: .Blood }]
 }

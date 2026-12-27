@@ -1,0 +1,680 @@
+namespace periods
+
+// Uptime probes. HTTP and WebSocket go through curl, TLS through openssl, TCP and DNS use
+// sockets directly. Nothing user-supplied ever reaches a shell: curl reads its options from a
+// private file, and openssl gets plain arguments.
+
+pub bundle Io = { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Dns }
+
+pub const BODY_LIMIT: u64 = 1048576
+pub const CURL_MARK: str = "\n@@PERIODS "
+
+@derive(std.Json)
+pub struct Timing {
+    dns_ms: u64 = 0,
+    tcp_ms: u64 = 0,
+    tls_ms: u64 = 0,
+    ttfb_ms: u64 = 0,
+    transfer_ms: u64 = 0,
+    total_ms: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct TlsInfo {
+    version: str = "",
+    cipher_suite: str = "",
+    issuer: str = "",
+    subject: str = "",
+    not_after: str = "",
+    expiry_hours: f64 = 0.0,
+    expiry_days: f64 = 0.0,
+    verified: bool = false,
+}
+
+@derive(std.Json)
+pub struct DnsInfo {
+    query_name: str = "",
+    query_type: str = "",
+    resolver: str = "",
+    rcode: str = "",
+    answers: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ProbeResult {
+    id: str = "",
+    monitor_id: str = "",
+    timestamp: str = "",
+    status: str = "down",
+    success: bool = false,
+    status_code: u64 = 0,
+    connected: bool = false,
+    duration_ms: u64 = 0,
+    timing: Timing = Timing {},
+    @std.Json(omit_empty) tls: Option<TlsInfo> = .None,
+    @std.Json(omit_empty) dns: Option<DnsInfo> = .None,
+    @std.Json(omit_empty) ip: str = "",
+    protocol: str = "",
+    condition_results: Vec<CondResult> = [],
+    @std.Json(omit_empty) errors: Vec<str> = [],
+    @std.Json(omit_empty) body_preview: str = "",
+}
+
+pub struct CurlRun {
+    started: bool = false,
+    truncated: bool = false,
+    exit: u64 = 0,
+    code: u64 = 0,
+    body: str = "",
+    ip: str = "",
+    times: Vec<f64> = [],
+    err: str = "",
+    verbose: str = "",
+    elapsed_ms: u64 = 0,
+}
+
+// ---------- shared helpers ----------
+
+pub fn rand_hex(n: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = try { std.sys.Random.bytes(n)? } catch { _ => std.bytes.of_str("${std.sys.Clock.now()}${std.time.wall_ns()}") }
+    std.enc.hex_32(std.crypto.sha256(raw))[0..std.num.min(n * 2, 64)].clone()
+}
+
+/// Writes a file only its owner can read, replacing it in one step.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed("periods")
+    let tmp = "${path}.${seed.0}-${seed.1}.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+    let ok = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+        fail std.sys.io(std.sys.IoKind.Other { code: 5 }, path)
+    }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { _ => fallback.clone() }
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } { std.time.wall_ns() }
+
+pub fn iso_ms(ns: i64) -> str {
+    let ms = ns / 1000000
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 })
+}
+
+pub fn round1(v: f64) -> f64 { let x = v * 10.0; (if x >= 0.0 { x + 0.5 } else { x - 0.5 }).to_i64().to_f64() / 10.0 }
+pub fn round2(v: f64) -> f64 { let x = v * 100.0; (x + 0.5).to_i64().to_f64() / 100.0 }
+
+pub fn month_number(m: str) -> u64 {
+    let names: Vec<str> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    let i: u64 = 0
+    let low = ascii_lower(m)
+    while i < 12 { if names[i] == low { return i + 1 }; i = i + 1 }
+    0
+}
+
+pub fn pad2(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `Jan  2 15:04:05 2027 GMT`, as openssl and curl print certificate dates, to RFC 3339.
+pub fn cert_date(raw: str) -> str {
+    let p = split_ws(raw)
+    if p.len() < 4 { return "" }
+    let mon = month_number(p[0])
+    let day = try { std.num.parse_u64(p[1])? } catch { _ => 0 }
+    let year = try { std.num.parse_u64(p[3])? } catch { _ => 0 }
+    if mon == 0 || day == 0 || year < 1970 || p[2].len() != 8 { return "" }
+    "${year}-${pad2(mon)}-${pad2(day)}T${p[2]}Z"
+}
+
+pub fn dn_part(dn: str) -> str {
+    // Common name, or the organization when a certificate has none.
+    for want in ["CN", "O"] {
+        for piece in dn.split(",") {
+            let kv = piece.split("=")
+            if kv.len() >= 2 && kv[0].trim() == want { return kv[1].trim() }
+        }
+    }
+    clip(dn.trim(), 80)
+}
+
+pub fn tls_info(version: str, cipher: str, subject: str, issuer: str, expires: str, verified: bool, now: i64) -> TlsInfo {
+    let t = TlsInfo { version: version.replace("TLSv", "TLS"), cipher_suite: cipher.clone(), subject: dn_part(subject), issuer: dn_part(issuer), not_after: cert_date(expires), verified: verified }
+    if rfc_ns(t.not_after) is .Some(ns) {
+        let hours = ((ns - now) / 1000000000).to_f64() / 3600.0
+        t.expiry_hours = round1(hours)
+        t.expiry_days = round1(hours / 24.0)
+    }
+    t
+}
+
+pub fn finish_probe(mut r: ProbeResult, m: Monitor, c: CondCtx) {
+    let all = true
+    for raw in m.conditions {
+        let x = cond_eval(raw, c)
+        if !x.success { all = false }
+        r.condition_results.push(x)
+    }
+    r.success = all && r.errors.len() == 0
+    r.status = if !r.success { "down" } else if m.degraded_threshold_ms > 0 && r.duration_ms >= m.degraded_threshold_ms { "degraded" } else { "up" }
+}
+
+// ---------- curl ----------
+
+/// Quotes a value for a curl config file.
+pub fn cq(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+}
+
+pub fn curl_secs(ms: u64) -> str { "${ms / 1000}.${(ms % 1000) / 100}" }
+
+/// Runs curl with options from a private temporary file, so urls, tokens and bodies never show
+/// up in the process list and can't add options of their own.
+pub fn curl_run(dir: str, options: str, timeout_ms: u64) -> CurlRun needs { Io } {
+    let out = CurlRun {}
+    let tmp_dir = "${dir}/tmp"
+    let _ = try { ensure_dir(tmp_dir)? } catch { _ => () }
+    let path = "${tmp_dir}/curl-${rand_hex(12)}.conf"
+    let conf = options.clone()
+    conf.push("silent\nshow-error\nverbose\ngloboff\n")
+    conf.push("max-time = ${curl_secs(timeout_ms)}\nconnect-timeout = ${curl_secs(timeout_ms)}\n")
+    conf.push("write-out = ${cq("${CURL_MARK}%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{remote_ip}")}\n")
+    let wrote = try { write_private(path, std.bytes.of_str(conf))?; true } catch { _ => false }
+    if !wrote { out.err = "could not write a temporary file"; return out }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, (timeout_ms + 2000) * 1000000)
+    let ran = try { std.sys.run_bytes(cmd, BODY_LIMIT + 4096)? } catch { _ => {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+        out.err = "curl is not installed or could not start"
+        return out
+    } }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    out.started = true
+    out.truncated = ran.truncated
+    out.elapsed_ms = ran.elapsed_ms
+    out.verbose = std.text.from_utf8_lossy(ran.stderr)
+    out.exit = match ran.status { std.sys.Exit.Code { code } => code.to_u64(), _ => 255 }
+    let text = std.text.from_utf8_lossy(ran.stdout)
+    let at: Option<u64> = try { .Some(std.text.rfind(text, CURL_MARK)?) } catch { _ => .None }
+    if at is .Some(i) {
+        out.body = text[0..i].clone()
+        let meta = split_ws(text[(i + CURL_MARK.len())..text.len()].clone())
+        out.code = parse_u64_safe(meta.get_cloned(0) ?? "0")
+        let k: u64 = 1
+        while k <= 5 { out.times.push(parse_f64_safe(meta.get_cloned(k) ?? "0")); k = k + 1 }
+        out.ip = meta.get_cloned(6) ?? ""
+    } else { out.body = text }
+    for line in out.verbose.lines() {
+        if line.starts_with("curl: (") {
+            let e = find_opt(line, ") ")
+            out.err = if e is .Some(j) { line[(j + 2)..line.len()].trim() } else { line.clone() }
+        }
+    }
+    if ran.timed_out && out.err.is_empty() { out.err = "timed out" }
+    if out.exit != 0 && out.err.is_empty() && !out.truncated { out.err = "curl failed with exit ${out.exit}" }
+    out
+}
+
+pub struct CurlSeen { code: u64 = 0, headers: Map<str, str> = Map.new(), tls: Option<TlsInfo> = .None }
+
+/// Picks the last response headers and the certificate out of curl's verbose log.
+pub fn curl_seen(verbose: str, verified: bool, now: i64) -> CurlSeen {
+    let s = CurlSeen {}
+    let ver = ""
+    let cipher = ""
+    let subject = ""
+    let issuer = ""
+    let expires = ""
+    for raw in verbose.lines() {
+        let line = raw.trim().clone()
+        if line.starts_with("< HTTP/") {
+            s.headers = Map.new()
+            s.code = parse_u64_safe(split_ws(line).get_cloned(2) ?? "0")
+        } else if line.starts_with("< ") {
+            if find_opt(line, ":") is .Some(i) { if i > 2 && s.headers.len() < 200 { s.headers.insert(ascii_lower(line[2..i].clone()), line[(i + 1)..line.len()].trim()) } }
+        } else if line.starts_with("* SSL connection using ") {
+            let p = split_ws(line)
+            ver = p.get_cloned(4) ?? ""
+            cipher = p.get_cloned(6) ?? ""
+        } else if line.starts_with("*") {
+            let t = line[1..line.len()].trim()
+            if t.starts_with("subject: ") { subject = t[9..t.len()].clone() }
+            else if t.starts_with("issuer: ") { issuer = t[8..t.len()].clone() }
+            else if t.starts_with("expire date: ") { expires = t[13..t.len()].clone() }
+        }
+    }
+    if !ver.is_empty() { s.tls = .Some(tls_info(ver, cipher, subject.replace(";", ","), issuer.replace(";", ","), expires, verified, now)) }
+    s
+}
+
+pub fn step_ms(a: f64, b: f64) -> u64 { if b > a { ((b - a) * 1000.0 + 0.5).to_u64() } else { 0 } }
+
+pub fn fill_timing(mut r: ProbeResult, c: CurlRun) {
+    let total = if c.times.len() == 5 { (c.times[4] * 1000.0 + 0.5).to_u64() } else { c.elapsed_ms }
+    r.duration_ms = std.num.max(total, 1)
+    r.timing.total_ms = r.duration_ms
+    if c.times.len() != 5 { return }
+    r.timing.dns_ms = step_ms(0.0, c.times[0])
+    r.timing.tcp_ms = step_ms(c.times[0], c.times[1])
+    r.timing.tls_ms = step_ms(c.times[1], c.times[2])
+    let ready = if c.times[2] > c.times[1] { c.times[2] } else { c.times[1] }
+    r.timing.ttfb_ms = step_ms(ready, c.times[3])
+    r.timing.transfer_ms = step_ms(c.times[3], c.times[4])
+}
+
+pub fn monitor_headers(m: Monitor) -> str {
+    let o = ""
+    let agent = false
+    if m.headers is .Some(h) {
+        for k in h.keys() {
+            if !header_name_ok(k) { continue }
+            if ascii_lower(k) == "user-agent" { agent = true }
+            o.push("header = ${cq("${k}: ${h.lookup(k) ?? ""}")}\n")
+        }
+    }
+    if !agent { o.push("user-agent = \"Periods/1.0 (uptime check)\"\n") }
+    o
+}
+
+pub fn probe_http(m: Monitor, dir: str) -> ProbeResult needs { Io } {
+    let r = ProbeResult { protocol: if ascii_lower(m.url).starts_with("https://") { "https" } else { "http" } }
+    try { check_http_url(m.url)? } catch { Oops { msg } => { r.errors.push(msg); finish_probe(mut r, m, CondCtx {}); return r } }
+    let o = "url = ${cq(m.url)}\n"
+    if m.method == "HEAD" { o.push("head\n") } else if m.method != "GET" || !m.body.is_empty() { o.push("request = ${cq(m.method)}\n") }
+    if !m.body.is_empty() { o.push("data-raw = ${cq(m.body)}\n") }
+    if m.insecure { o.push("insecure\n") }
+    if m.follow_redirects ?? true { o.push("location\nmax-redirs = 5\n") }
+    o.push("proto = \"=http,https\"\nproto-redir = \"=http,https\"\n")
+    o.push(monitor_headers(m))
+    let c = curl_run(dir, o, duration_ms_or(m.timeout, 10000))
+    let now = now_ns()
+    fill_timing(mut r, c)
+    let ctx = CondCtx { rt_ms: r.duration_ms }
+    if c.started && blocked_ip(c.ip) {
+        r.errors.push("that address is not allowed (cloud metadata or link-local)")
+        finish_probe(mut r, m, ctx)
+        return r
+    }
+    let seen = curl_seen(c.verbose, !m.insecure, now)
+    let code = if c.code > 0 { c.code } else { seen.code }
+    r.ip = c.ip.clone()
+    if code == 0 || !(c.exit == 0 || c.truncated) {
+        r.errors.push(if c.err.is_empty() { "no response" } else { c.err.clone() })
+        r.tls = seen.tls.clone()
+        finish_probe(mut r, m, ctx)
+        return r
+    }
+    r.connected = true
+    r.status_code = code
+    r.tls = seen.tls.clone()
+    r.body_preview = clip(c.body.trim(), 512)
+    ctx.status = code
+    ctx.connected = true
+    ctx.body = c.body.clone()
+    ctx.headers = seen.headers.clone()
+    ctx.ip = c.ip.clone()
+    cert_ctx(mut ctx, r.tls, now)
+    finish_probe(mut r, m, ctx)
+    r
+}
+
+pub fn cert_ctx(mut c: CondCtx, tls: Option<TlsInfo>, now: i64) {
+    if tls is .Some(t) {
+        c.tls_version = t.version.clone()
+        if rfc_ns(t.not_after) is .Some(ns) { c.has_cert = true; c.cert_secs = (ns - now) / 1000000000 }
+    }
+}
+
+pub fn probe_ws(m: Monitor, dir: str) -> ProbeResult needs { Io } {
+    let low = ascii_lower(m.url)
+    let secure = low.starts_with("wss://")
+    let r = ProbeResult { protocol: if secure { "wss" } else { "ws" } }
+    let skip: u64 = if secure { 6 } else if low.starts_with("ws://") { 5 } else { 0 }
+    let url = "${if secure { "https" } else { "http" }}://${m.url[skip..m.url.len()]}"
+    try { check_http_url(url)? } catch { Oops { msg } => { r.errors.push(msg); finish_probe(mut r, m, CondCtx {}); return r } }
+    let key = std.enc.base64_str(try { std.sys.Random.bytes(16)? } catch { _ => std.bytes.of_str("periods-ws-check") }, .Standard)
+    let o = "url = ${cq(url)}\nhttp1.1\nproto = \"=http,https\"\n"
+    if m.insecure { o.push("insecure\n") }
+    o.push("header = \"Connection: Upgrade\"\nheader = \"Upgrade: websocket\"\nheader = \"Sec-WebSocket-Version: 13\"\nheader = ${cq("Sec-WebSocket-Key: ${key}")}\n")
+    o.push(monitor_headers(m))
+    // curl keeps an upgraded socket open until its time limit, so keep that limit short.
+    let c = curl_run(dir, o, std.num.min(duration_ms_or(m.timeout, 10000), 5000))
+    let now = now_ns()
+    let seen = curl_seen(c.verbose, !m.insecure, now)
+    fill_timing(mut r, c)
+    r.ip = c.ip.clone()
+    r.tls = seen.tls.clone()
+    r.status_code = if c.code > 0 { c.code } else { seen.code }
+    if r.status_code == 101 && c.times.len() == 5 {
+        r.duration_ms = std.num.max((c.times[3] * 1000.0 + 0.5).to_u64(), 1)
+        r.timing.total_ms = r.duration_ms
+        r.timing.transfer_ms = 0
+    }
+    let want = std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)
+    if blocked_ip(c.ip) { r.errors.push("that address is not allowed (cloud metadata or link-local)") }
+    else if r.status_code == 101 && (seen.headers.lookup("sec-websocket-accept") ?? "") == want { r.connected = true }
+    else if r.status_code > 0 { r.errors.push("websocket upgrade failed (status ${r.status_code})") }
+    else { r.errors.push(if c.err.is_empty() { "no response" } else { c.err.clone() }) }
+    let ctx = CondCtx { status: r.status_code, connected: r.connected, rt_ms: r.duration_ms, headers: seen.headers.clone(), ip: r.ip.clone() }
+    cert_ctx(mut ctx, r.tls, now)
+    finish_probe(mut r, m, ctx)
+    r
+}
+
+// ---------- TCP and TLS ----------
+
+pub fn split_target(raw: str, fallback_port: str) -> (str, str) {
+    let s = raw.trim()
+    if find_opt(s, "://") is .Some(i) { s = s[(i + 3)..s.len()].clone() }
+    if find_opt(s, "/") is .Some(i) { s = s[0..i].clone() }
+    let host = target_host(s)
+    let port = fallback_port.clone()
+    let at: Option<u64> = try { .Some(std.text.rfind(s, ":")?) } catch { _ => .None }
+    if at is .Some(i) { if !s[i..s.len()].contains("]") && !(host.contains(":") && !s.starts_with("[")) { port = s[(i + 1)..s.len()].clone() } }
+    (host, port)
+}
+
+/// First address of `host`, or why there is none.
+pub fn resolve_one(host: str) -> str needs { std.sys.Dns } fails { Oops } {
+    if blocked_host(host) { fail Oops { msg: "that address is not allowed (cloud metadata or link-local)" } }
+    let literal = try { let _i = std.sys.IpAddr.parse(host)?; true } catch { _ => false }
+    if literal { return host.clone() }
+    let all = try { std.sys.Dns.resolve(host)? } catch { _ => fail Oops { msg: "could not resolve ${host}" } }
+    for ip in all { if blocked_ip(ip) { fail Oops { msg: "that address is not allowed (cloud metadata or link-local)" } } }
+    if all.len() == 0 { fail Oops { msg: "could not resolve ${host}" } }
+    all[0].clone()
+}
+
+pub fn dial(ip: str, port: str, timeout_ms: u64) needs { std.sys.Net } fails { Oops } {
+    let p = try { std.num.parse_u16(port)? } catch { _ => fail Oops { msg: "bad port \"${port}\"" } }
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, p)? } catch { _ => fail Oops { msg: "bad address ${ip}" } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }))? } catch { std.sys.IoError { kind, .. } => {
+        let why = match kind { std.sys.IoKind.TimedOut => "connection timed out", std.sys.IoKind.Other { code } => if code == 111 { "connection refused" } else if code == 113 || code == 101 { "network unreachable" } else { "connection failed" }, _ => "connection failed" }
+        fail Oops { msg: "${why} (${ip}:${port})" }
+    } }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn probe_socket(m: Monitor, tls: bool) -> ProbeResult needs { Io } {
+    let r = ProbeResult { protocol: if tls { "tls" } else { "tcp" } }
+    let hp = split_target(m.url, if tls { "443" } else { "" })
+    let timeout = duration_ms_or(m.timeout, 10000)
+    let t = std.time.Timer.start()
+    let ctx = CondCtx {}
+    let fault = try {
+        let ip = resolve_one(hp.0)?
+        r.ip = ip.clone()
+        r.timing.dns_ms = t.elapsed_ms()
+        dial(ip, hp.1, timeout)?
+        r.timing.tcp_ms = t.elapsed_ms() - r.timing.dns_ms
+        r.connected = true
+        if tls {
+            let info = tls_handshake(ip, hp.0, hp.1, timeout, m.insecure)?
+            r.timing.tls_ms = t.elapsed_ms() - r.timing.dns_ms - r.timing.tcp_ms
+            r.tls = .Some(info)
+        }
+        ""
+    } catch { Oops { msg } => msg }
+    if !fault.is_empty() { r.errors.push(fault); r.connected = false }
+    r.duration_ms = std.num.max(t.elapsed_ms(), 1)
+    r.timing.total_ms = r.duration_ms
+    ctx.connected = r.connected
+    ctx.rt_ms = r.duration_ms
+    ctx.ip = r.ip.clone()
+    cert_ctx(mut ctx, r.tls, now_ns())
+    finish_probe(mut r, m, ctx)
+    r
+}
+
+pub fn tls_handshake(ip: str, host: str, port: str, timeout_ms: u64, insecure: bool) -> TlsInfo needs { Io } fails { Oops } {
+    let cmd = std.sys.command("sh")
+    // The script is fixed; every value is a positional argument.
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec openssl s_client \"$$@\" </dev/null")
+    std.sys.arg(mut cmd, "openssl")
+    std.sys.arg(mut cmd, "-connect")
+    std.sys.arg(mut cmd, if ip.contains(":") { "[${ip}]:${port}" } else { "${ip}:${port}" })
+    let literal = try { let _i = std.sys.IpAddr.parse(host)?; true } catch { _ => false }
+    if literal { std.sys.arg(mut cmd, "-verify_ip"); std.sys.arg(mut cmd, host) } else {
+        std.sys.arg(mut cmd, "-servername")
+        std.sys.arg(mut cmd, host)
+        std.sys.arg(mut cmd, "-verify_hostname")
+        std.sys.arg(mut cmd, host)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000)
+    let ran = try { std.sys.run_bytes(cmd, 262144)? } catch { _ => fail Oops { msg: "openssl is not installed" } }
+    if ran.timed_out { fail Oops { msg: "tls handshake timed out" } }
+    let text = std.text.from_utf8_lossy(ran.stdout)
+    let subject = ""
+    let issuer = ""
+    let expires = ""
+    let version = ""
+    let cipher = ""
+    let verdict = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("subject=") && subject.is_empty() { subject = line[8..line.len()].clone() }
+        else if line.starts_with("issuer=") && issuer.is_empty() { issuer = line[7..line.len()].clone() }
+        else if line.contains("NotAfter: ") && expires.is_empty() { expires = line[((find_opt(line, "NotAfter: ") ?? 0) + 10)..line.len()].clone() }
+        else if line.starts_with("New, TLS") && line.contains("Cipher is ") {
+            let p = line.split(",")
+            version = (p.get_cloned(1) ?? "").trim()
+            cipher = (p.get_cloned(2) ?? "").trim().replace("Cipher is ", "")
+        }
+        else if line.starts_with("Verify return code: ") || line.starts_with("Verification error: ") { if verdict.is_empty() || line.starts_with("Verification error: ") { verdict = line.clone() } }
+    }
+    if cipher.is_empty() || cipher == "(NONE)" { fail Oops { msg: "tls handshake failed" } }
+    let good = verdict.starts_with("Verify return code: 0")
+    if !good && !insecure { fail Oops { msg: "certificate not trusted: ${clip(verdict.replace("Verification error: ", "").replace("Verify return code: ", ""), 100)}" } }
+    tls_info(version, cipher, subject, issuer, expires, good, now_ns())
+}
+
+// ---------- DNS ----------
+
+pub fn dns_code(kind: str) -> u64 {
+    if kind == "A" { 1 } else if kind == "NS" { 2 } else if kind == "CNAME" { 5 } else if kind == "MX" { 15 } else if kind == "TXT" { 16 } else if kind == "AAAA" { 28 } else { 1 }
+}
+
+pub fn dns_query(id: u64, name: str, kind: str) -> std.bytes.Bytes fails { Oops } {
+    let q = std.bytes.Bytes.new()
+    q.push_byte((id / 256 % 256).to_u8())
+    q.push_byte((id % 256).to_u8())
+    for b in [1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { q.push_byte(b) }
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        if label.len() > 63 { fail Oops { msg: "bad DNS name" } }
+        q.push_byte(label.len().to_u8())
+        q.push_str(label)
+    }
+    q.push_byte(0u8)
+    q.push_byte(0u8)
+    q.push_byte(dns_code(kind).to_u8())
+    q.push_byte(0u8)
+    q.push_byte(1u8)
+    q
+}
+
+pub fn be16(b: [u8], at: u64) -> u64 { if at + 1 < b.len { b[at].to_u64() * 256 + b[at + 1].to_u64() } else { 0 } }
+
+/// Reads a possibly compressed name; the second value is where the record continues.
+pub fn dns_name(b: [u8], from: u64) -> (str, u64) {
+    let out = ""
+    let at = from
+    let after: u64 = 0
+    let hops: u64 = 0
+    while at < b.len && hops < 64 {
+        let n = b[at].to_u64()
+        hops = hops + 1
+        if n == 0 { if after == 0 { after = at + 1 }; break }
+        if n >= 192 {
+            if after == 0 { after = at + 2 }
+            at = be16(b, at) - 49152
+            continue
+        }
+        if at + 1 + n > b.len { break }
+        if !out.is_empty() { out.push(".") }
+        out.push(safe_token(std.text.from_utf8_lossy(b[(at + 1)..(at + 1 + n)]), 63))
+        at = at + 1 + n
+    }
+    if after == 0 { after = b.len }
+    (out, after)
+}
+
+pub fn dns_answers(b: [u8], kind: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let qd = be16(b, 4)
+    let an = be16(b, 6)
+    let at: u64 = 12
+    let i: u64 = 0
+    while i < qd { at = dns_name(b, at).1 + 4; i = i + 1 }
+    i = 0
+    while i < an && i < 64 && at < b.len {
+        at = dns_name(b, at).1
+        let typ = be16(b, at)
+        let len = be16(b, at + 8)
+        let d = at + 10
+        if d + len > b.len { break }
+        if typ == dns_code(kind) {
+            if typ == 1 && len == 4 { out.push("${b[d]}.${b[d + 1]}.${b[d + 2]}.${b[d + 3]}") }
+            else if typ == 28 && len == 16 {
+                let parts = Vec.new<str>()
+                let k: u64 = 0
+                while k < 8 { parts.push(hex16(be16(b, d + k * 2))); k = k + 1 }
+                let full = std.text.join(parts, ":")
+                out.push(try { std.sys.IpAddr.parse(full)?.text() } catch { _ => full.clone() })
+            }
+            else if typ == 2 || typ == 5 { out.push(dns_name(b, d).0.clone()) }
+            else if typ == 15 { out.push("${be16(b, d)} ${dns_name(b, d + 2).0}") }
+            else if typ == 16 {
+                let t = ""
+                let k = d
+                while k < d + len {
+                    let n = b[k].to_u64()
+                    if k + 1 + n > d + len { break }
+                    t.push(std.text.from_utf8_lossy(b[(k + 1)..(k + 1 + n)]))
+                    k = k + 1 + n
+                }
+                out.push(clip(t, 300))
+            }
+        }
+        at = d + len
+        i = i + 1
+    }
+    out
+}
+
+pub fn hex16(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for div in [4096u64, 256u64, 16u64, 1u64] { let k: u64 = n / div % 16; out.push(digits[k..(k + 1)]) }
+    out
+}
+
+pub fn system_resolver() -> str needs { std.sys.Fs } {
+    for line in read_or("/etc/resolv.conf", "").lines() {
+        let p = split_ws(line)
+        if p.len() >= 2 && p[0] == "nameserver" { return p[1].clone() }
+    }
+    "127.0.0.1"
+}
+
+pub fn wait_readable(fd: std.os.Fd, ms: u64) -> bool needs { std.os.Libc } {
+    let b = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    let n = try { std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(1), ms.to_i32())? } catch { _ => 0 }
+    n > 0
+}
+
+pub fn wait_writable(fd: std.os.Fd, ms: u64) -> bool needs { std.os.Libc } {
+    let b = std.os.poll_batch_fd(fd.borrow(), std.os.POLLOUT)
+    let n = try { std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(1), ms.to_i32())? } catch { _ => 0 }
+    n > 0
+}
+
+pub fn dns_exchange(server: str, port: str, name: str, kind: str, timeout_ms: u64) -> (str, Vec<str>) needs { Io, std.os.Libc } fails { Oops } {
+    let p = try { std.num.parse_u16(port)? } catch { _ => fail Oops { msg: "bad resolver port" } }
+    let addr = try { std.sys.SocketAddr.parse_ip(server, p)? } catch { _ => fail Oops { msg: "resolver must be an IP address" } }
+    let rnd = try { std.sys.Random.bytes(2)? } catch { _ => Vec.new<u8>() }
+    let id = if rnd.len() == 2 { rnd[0].to_u64() * 256 + rnd[1].to_u64() } else { 4242 }
+    let q = dns_query(id, name, kind)?
+    let fd = try { std.sys.Net.socket(std.sys.SocketAddr.family(addr), .Datagram)? } catch { _ => fail Oops { msg: "could not open a socket" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let t = std.time.Timer.start()
+    let tries: u64 = 0
+    while tries < 3 && t.elapsed_ms() < timeout_ms {
+        let _ = try { std.sys.Net.send_to(fd, addr, q.view_of())? } catch { _ => fail Oops { msg: "could not reach the resolver" } }
+        let slot = std.num.max(timeout_ms / 3, 100)
+        if wait_readable(fd, slot) {
+            let buf = std.bytes.Bytes.new()
+            let _ = try { let _g = std.sys.Net.recv_from(fd, mut buf, 4096)?; true } catch { _ => false }
+            let b = buf.view_of()
+            if b.len >= 12 && be16(b, 0) == id {
+                let rc = b[3].to_u64() % 16
+                let name_of = if rc == 0 { "NOERROR" } else if rc == 2 { "SERVFAIL" } else if rc == 3 { "NXDOMAIN" } else if rc == 5 { "REFUSED" } else { "ERROR" }
+                return (name_of.clone(), dns_answers(b, kind))
+            }
+        }
+        tries = tries + 1
+    }
+    fail Oops { msg: "TIMEOUT" }
+}
+
+pub fn probe_dns(m: Monitor) -> ProbeResult needs { Io, std.os.Libc } {
+    let r = ProbeResult { protocol: "dns" }
+    let d = (m.dns ?? DnsOpts { query_name: target_host(m.url), query_type: "A" }).clone()
+    let shown = if d.resolver.is_empty() { "system" } else { d.resolver.clone() }
+    let hp = if d.resolver.is_empty() { (system_resolver(), "53") } else { split_target(d.resolver, "53") }
+    let t = std.time.Timer.start()
+    let info = DnsInfo { query_name: d.query_name.clone(), query_type: d.query_type.clone(), resolver: shown, rcode: "ERROR" }
+    try {
+        let got = dns_exchange(hp.0, hp.1, d.query_name, d.query_type, duration_ms_or(m.timeout, 5000))?
+        info.rcode = got.0.clone()
+        info.answers = got.1.clone()
+        info.answers.sort()
+        r.connected = info.rcode == "NOERROR"
+        if !r.connected { r.errors.push("${d.query_name}: ${info.rcode}") }
+        else if info.answers.len() > 0 { r.ip = info.answers[0].clone() }
+        else { r.errors.push("${d.query_name}: no ${d.query_type} records") }
+    } catch { Oops { msg } => { if msg == "TIMEOUT" { info.rcode = "TIMEOUT" }; r.errors.push("dns: ${msg}") } }
+    r.duration_ms = std.num.max(t.elapsed_ms(), 1)
+    r.timing.dns_ms = r.duration_ms
+    r.timing.total_ms = r.duration_ms
+    let ctx = CondCtx { connected: r.connected, rt_ms: r.duration_ms, rcode: info.rcode.clone(), answers: info.answers.clone(), ip: r.ip.clone() }
+    r.dns = .Some(info)
+    finish_probe(mut r, m, ctx)
+    r
+}
+
+pub fn run_probe(m: Monitor, dir: str) -> ProbeResult needs { Io, std.os.Libc } {
+    let start = now_ns()
+    let r = if m.type == "http" { probe_http(m, dir) } else if m.type == "ws" { probe_ws(m, dir) } else if m.type == "dns" { probe_dns(m) } else { probe_socket(m, m.type == "tls") }
+    r.id = "${start / 1000000}-${rand_hex(4)}"
+    r.monitor_id = m.id.clone()
+    r.timestamp = iso_ms(start)
+    r
+}
+
+test "certificate dates and names" {
+    assert cert_date("Jan  2 15:04:05 2027 GMT") == "2027-01-02T15:04:05Z"
+    assert cert_date("nope") == ""
+    assert dn_part("C = US, O = Let's Encrypt, CN = R11") == "R11"
+    assert dn_part("C=US, O=Google") == "Google"
+}
+
+test "curl values are quoted" {
+    assert cq("a\"b\\c\nurl = x") == "\"a\\\"b\\\\c\\nurl = x\""
+    assert split_target("tcp://example.com:22", "").1 == "22"
+    assert split_target("tls://[::1]:8443", "443").0 == "::1"
+    assert split_target("tls://example.com", "443").1 == "443"
+}
+
+test "dns packets" {
+    let b: Vec<u8> = [0, 1, 129, 128, 0, 1, 0, 1, 0, 0, 0, 0, 1, 97, 2, 105, 111, 0, 0, 1, 0, 1, 192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]
+    let a = dns_answers(b, "A")
+    assert a.len() == 1
+    assert a[0] == "1.2.3.4"
+}

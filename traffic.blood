@@ -1,0 +1,323 @@
+namespace periods
+
+// Per-site traffic from a Caddy JSON access log: hits, visitors, bots, AI bots, errors and red
+// flags, one small file per day, kept for 90 days.
+
+@derive(std.Json)
+pub struct TrafficFlag { time: str = "", ip: str = "", host: str = "", path: str = "", kind: str = "", severity: str = "low", detail: str = "" }
+
+@derive(std.Json)
+pub struct HostDay {
+    hits: u64 = 0,
+    visitors: u64 = 0,
+    bots: u64 = 0,
+    ai_bots: u64 = 0,
+    errors: u64 = 0,
+    red_flags: u64 = 0,
+    bytes: u64 = 0,
+    paths: Map<str, u64> = Map.new(),
+    agents: Map<str, u64> = Map.new(),
+    /// Hits per address, today only. Dropped when the day ends.
+    ips: Map<str, u64> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct DayFile { day: str = "", hosts: Map<str, HostDay> = Map.new() }
+
+@derive(std.Json)
+pub struct CaddyReq { remote_ip: str = "", client_ip: str = "", host: str = "", uri: str = "", headers: Option<Map<str, Vec<str>>> = .None }
+
+@derive(std.Json)
+pub struct CaddyLine { ts: Option<f64> = .None, request: Option<CaddyReq> = .None, status: u64 = 0, size: u64 = 0, resp_headers: Option<Map<str, Vec<str>>> = .None }
+
+pub struct Traffic { today: DayFile, flags: Vec<TrafficFlag>, dirty: bool, saved_at: u64 }
+
+pub const AI_BOTS: Vec<(str, str)> = [("gptbot", "GPTBot"), ("chatgpt-user", "ChatGPT"), ("oai-searchbot", "OpenAI Search"), ("claudebot", "ClaudeBot"), ("claude-user", "Claude"), ("claude-searchbot", "Claude Search"), ("claude-web", "ClaudeBot"), ("anthropic-ai", "ClaudeBot"), ("perplexity", "Perplexity"), ("ccbot", "CCBot"), ("google-extended", "Google AI"), ("bytespider", "Bytespider"), ("amazonbot", "Amazonbot"), ("applebot-extended", "Apple AI"), ("meta-externalagent", "Meta AI"), ("cohere-ai", "Cohere"), ("diffbot", "Diffbot"), ("mistralai", "Mistral"), ("youbot", "YouBot"), ("deepseek", "DeepSeek")]
+
+pub const BOTS: Vec<(str, str)> = [("googlebot", "Googlebot"), ("bingbot", "Bingbot"), ("yandex", "Yandex"), ("baiduspider", "Baidu"), ("duckduckbot", "DuckDuckBot"), ("applebot", "Applebot"), ("ahrefs", "Ahrefs"), ("semrush", "Semrush"), ("mj12bot", "MJ12"), ("dotbot", "DotBot"), ("facebookexternalhit", "Facebook"), ("telegrambot", "Telegram"), ("whatsapp", "WhatsApp"), ("discordbot", "Discord"), ("slackbot", "Slack"), ("periods/", "Periods"), ("supper", "Supper"), ("uptime", "Uptime checker"), ("censys", "Censys"), ("zgrab", "zgrab"), ("masscan", "masscan"), ("nmap", "Nmap"), ("nuclei", "Nuclei"), ("sqlmap", "sqlmap"), ("nikto", "Nikto"), ("python", "Python script"), ("curl/", "curl"), ("wget", "wget"), ("go-http-client", "Go script"), ("java/", "Java script"), ("okhttp", "OkHttp"), ("node-fetch", "Node script"), ("axios", "Node script"), ("headless", "Headless browser"), ("bot", "Other bot"), ("crawl", "Other bot"), ("spider", "Other bot"), ("scan", "Scanner"), ("slurp", "Yahoo")]
+
+/// 2 for an AI crawler, 1 for any other bot, 0 for a person, with a display name.
+pub fn classify_ua(ua: str) -> (u64, str) {
+    let u = ascii_lower(ua)
+    if u.is_empty() { return (1, "No user agent") }
+    for b in AI_BOTS { if u.contains(b.0) { return (2, b.1.clone()) } }
+    for b in BOTS { if u.contains(b.0) { return (1, b.1.clone()) } }
+    (0, "")
+}
+
+pub fn path_only(uri: str) -> str { if find_opt(uri, "?") is .Some(i) { uri[0..i].clone() } else { uri.clone() } }
+
+/// Files that hold secrets. Nobody has a good reason to ask for them.
+pub fn is_secret_file(path: str) -> bool {
+    let p = ascii_lower(path)
+    p == "/.env" || p.contains("/.env.") || p.ends_with("/.env") || p.contains("/.git/") || p.contains("/.aws/") || p.contains("/.ssh/") || p.ends_with("/id_rsa") || p.ends_with("/wp-config.php.bak") || p.ends_with(".sql") || p.ends_with("/.htpasswd") || p.ends_with("/.npmrc") || p.ends_with("/docker-compose.yml")
+}
+
+pub fn is_probe_path(path: str) -> bool {
+    let p = ascii_lower(path)
+    is_secret_file(p) || p.contains("/wp-login") || p.contains("/wp-admin") || p.contains("/xmlrpc.php") || p.starts_with("/phpmyadmin") || p.starts_with("/pma") || p.starts_with("/actuator") || p.starts_with("/cgi-bin") || p.starts_with("/vendor/phpunit") || p.starts_with("/server-status") || p.starts_with("/boaform") || p.starts_with("/hnap1") || p.starts_with("/owa/")
+}
+
+pub fn is_injection(uri: str) -> bool {
+    let u = ascii_lower(uri)
+    for n in ["union+select", "union%20select", "%27%20or%20", "'+or+", "<script", "%3cscript", "../..", "..%2f..", "%2e%2e%2f", "etc/passwd", "etc%2fpasswd", "sleep(", "%00", "$${jndi", "%24%7bjndi", "php://", "base64_decode", ";wget", "%3bwget"] { if u.contains(n) { return true } }
+    false
+}
+
+pub fn is_trap(cfg: Config, host: str, path: str) -> bool {
+    if !cfg.traps.enabled || !cfg.traps.hosts.contains(host) { return false }
+    path == LURE_PATH || cfg.traps.paths.contains(path)
+}
+
+pub fn bump_key(mut m: Map<str, u64>, key: str, cap: u64) {
+    if !key.is_empty() && (m.contains(key) || m.len() < cap) { m.insert(key.clone(), (m.lookup(key) ?? 0) + 1) }
+}
+
+pub fn first_header(h: Option<Map<str, Vec<str>>>, name: str) -> str {
+    if h is .Some(m) { for k in m.keys() { if ascii_lower(k) == name { return (m.lookup(k) ?? []).get_cloned(0) ?? "" } } }
+    ""
+}
+
+pub fn add_flag(mut t: Traffic, f: TrafficFlag) {
+    t.flags.push(f.clone())
+    if t.flags.len() > 300 { t.flags = t.flags.slice(100, t.flags.len()) }
+}
+
+pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<Event> needs { std.sys.Fs } {
+    let p = try { std.json.decode<CaddyLine>(line)? } catch { _ => return .None }
+    let req = p.request ?? return .None
+    let sec = if p.ts is .Some(v) { if v > 1.0e9 && v < 9.0e9 { v.to_u64() } else { now } } else { now }
+    let stamp = iso_ms(sec.to_i64() * 1000000000)
+    let day = stamp[0..10].clone()
+    // Late lines from before midnight count towards the current file.
+    if day > t.today.day { traffic_close(cfg, mut t, day) }
+    let host = target_host(req.host)
+    if host.is_empty() || host.len() > 100 { host = "other" }
+    host = safe_token(host, 100)
+    if !t.today.hosts.contains(host) && t.today.hosts.len() >= 100 { host = "other" }
+    let ip = safe_token(if req.client_ip.is_empty() { req.remote_ip.clone() } else { req.client_ip.clone() }, 64)
+    let path = clip(one_line(path_only(req.uri)), 160)
+    let who = classify_ua(first_header(req.headers, "user-agent"))
+    let agg = t.today.hosts.lookup(host) ?? HostDay {}
+    agg.hits = agg.hits + 1
+    agg.bytes = agg.bytes + p.size
+    if p.status >= 500 { agg.errors = agg.errors + 1 }
+    if who.0 > 0 { agg.bots = agg.bots + 1; bump_key(mut agg.agents, who.1, 60) }
+    if who.0 == 2 { agg.ai_bots = agg.ai_bots + 1 }
+    let before = agg.ips.lookup(ip) ?? 0
+    if before == 0 && who.0 == 0 && agg.ips.len() < 20000 { agg.visitors = agg.visitors + 1 }
+    if before > 0 || agg.ips.len() < 20000 { agg.ips.insert(ip.clone(), before + 1) }
+    if p.status < 400 { bump_key(mut agg.paths, path, 300) }
+    let kind = ""
+    let sev = "low"
+    let out: Option<Event> = .None
+    let ctype = ascii_lower(first_header(p.resp_headers, "content-type"))
+    if is_trap(cfg, host, path) {
+        kind = "trap"
+        sev = "medium"
+        out = .Some(Event { kind: "trap", ip: ip.clone(), text: "${host}${path} (${if who.1.is_empty() { "browser" } else { who.1.clone() }})" })
+    } else if is_secret_file(path) && (p.status == 200 || p.status == 206) && p.size > 0 && p.resp_headers.is_some() && !ctype.contains("html") {
+        // Single-page apps answer every path with their HTML page; that is not a leak.
+        kind = "exposed"
+        sev = "critical"
+        out = .Some(Event { kind: "exposed", text: "${host}${path} answered ${p.status} with ${p.size} bytes" })
+    } else if is_probe_path(path) { kind = "probe" }
+    else if is_injection(req.uri) { kind = "injection"; sev = "medium" }
+    else if before + 1 == 2000 { kind = "high volume"; sev = "medium" }
+    if !kind.is_empty() {
+        agg.red_flags = agg.red_flags + 1
+        add_flag(mut t, TrafficFlag { time: stamp, ip: ip, host: host.clone(), path: path, kind: kind, severity: sev, detail: who.1.clone() })
+    }
+    t.today.hosts.insert(host.clone(), agg)
+    t.dirty = true
+    out
+}
+
+pub fn traffic_dir(cfg: Config) -> str { "${cfg.state_dir}/traffic" }
+
+pub fn load_day(cfg: Config, day: str) -> DayFile needs { std.sys.Fs } {
+    try { std.json.decode<DayFile>(read_or("${traffic_dir(cfg)}/${day}.json", "{}"))? } catch { _ => DayFile {} }
+}
+
+pub fn load_flags(cfg: Config) -> Vec<TrafficFlag> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<TrafficFlag>>(read_or("${traffic_dir(cfg)}/flags.json", "[]"))? } catch { _ => [] }
+}
+
+pub fn traffic_open(cfg: Config) -> Traffic needs { std.sys.Fs, std.sys.Clock } {
+    let day = iso_ms(now_ns())[0..10].clone()
+    let f = load_day(cfg, day)
+    f.day = day
+    Traffic { today: f, flags: load_flags(cfg), dirty: false, saved_at: 0 }
+}
+
+pub fn traffic_close(cfg: Config, mut t: Traffic, next: str) needs { std.sys.Fs } {
+    if t.today.hosts.len() > 0 {
+        let f = DayFile { day: t.today.day.clone() }
+        for h in t.today.hosts.keys() {
+            let a = t.today.hosts.lookup(h) ?? HostDay {}
+            a.ips = Map.new()
+            a.paths = top_map(a.paths, 50)
+            f.hosts.insert(h.clone(), a)
+        }
+        let _ = save_json("${traffic_dir(cfg)}/${f.day}.json", std.json.encode(f))
+    }
+    t.today = DayFile { day: next.clone() }
+}
+
+pub fn traffic_tick(cfg: Config, mut t: Traffic, mut cur: Cursor, mut errs: Vec<str>, mut out: Vec<Event>, now: u64) needs { std.sys.Fs } {
+    if !cfg.analytics.enabled || cfg.analytics.log_path.is_empty() { return }
+    let _ = try { ensure_dir(traffic_dir(cfg))? } catch { _ => () }
+    let from = cur.offsets.lookup("access") ?? 0
+    let got = try { read_new(cfg.analytics.log_path, from)? } catch { _ => { errs.push("cannot read ${cfg.analytics.log_path}"); return } }
+    if got.1 != from { cur.offsets.insert("access", got.1) }
+    for line in got.0.lines() { if !line.is_empty() { if traffic_line(cfg, mut t, line, now) is .Some(e) { out.push(e.clone()) } } }
+    let day = iso_ms(now.to_i64() * 1000000000)[0..10].clone()
+    if day > t.today.day { traffic_close(cfg, mut t, day); t.dirty = true }
+    if t.dirty && (now >= t.saved_at + 10) {
+        let _ = save_json("${traffic_dir(cfg)}/${t.today.day}.json", std.json.encode(t.today))
+        let _ = save_json("${traffic_dir(cfg)}/flags.json", std.json.encode(t.flags))
+        t.dirty = false
+        t.saved_at = now
+    }
+}
+
+pub fn traffic_prune(cfg: Config, now: i64) needs { std.sys.Fs } {
+    let cut = iso_ms(now - DAY_NS * RETENTION_DAYS.to_i64())[0..10].clone()
+    let list = try { std.sys.Fs.list(traffic_dir(cfg))? } catch { _ => [] }
+    for e in list { if e.name.starts_with("20") && e.name < cut { let _ = try { std.sys.Fs.remove("${traffic_dir(cfg)}/${e.name}")? } catch { _ => () } } }
+}
+
+// ---------- views ----------
+
+@derive(std.Json)
+pub struct Count { name: str = "", hits: u64 = 0 }
+
+@derive(std.Json)
+pub struct TrafficPoint { day: str = "", hits: u64 = 0, visitors: u64 = 0, bots: u64 = 0, ai_bots: u64 = 0, errors: u64 = 0, red_flags: u64 = 0 }
+
+@derive(std.Json)
+pub struct SiteTraffic {
+    host: str = "",
+    monitor_id: str = "",
+    name: str = "",
+    group: str = "",
+    hits: u64 = 0,
+    visitors: u64 = 0,
+    bots: u64 = 0,
+    ai_bots: u64 = 0,
+    errors: u64 = 0,
+    red_flags: u64 = 0,
+    bytes: u64 = 0,
+    days: Vec<TrafficPoint> = [],
+    top_paths: Vec<Count> = [],
+    top_bots: Vec<Count> = [],
+}
+
+@derive(std.Json)
+pub struct TrafficView {
+    connected: bool = false,
+    updated_at: str = "",
+    days: u64 = 0,
+    sites: Vec<SiteTraffic> = [],
+    flags: Vec<TrafficFlag> = [],
+}
+
+pub fn top_counts(m: Map<str, u64>, limit: u64) -> Vec<Count> {
+    let all = Vec.new<Count>()
+    for k in m.keys() { all.push(Count { name: k.clone(), hits: m.lookup(k) ?? 0 }) }
+    all.sort_by(|a, b| b.hits.cmp(a.hits))
+    if all.len() > limit { all.slice(0, limit) } else { all }
+}
+
+pub fn top_map(m: Map<str, u64>, limit: u64) -> Map<str, u64> {
+    if m.len() <= limit { return m.clone() }
+    let out: Map<str, u64> = Map.new()
+    for c in top_counts(m, limit) { out.insert(c.name.clone(), c.hits) }
+    out
+}
+
+pub fn traffic_connected(cfg: Config, now: i64) -> (bool, str) needs { std.sys.Fs } {
+    if !cfg.analytics.enabled { return (false, "") }
+    let s = try { std.sys.Fs.stat(cfg.analytics.log_path)? } catch { _ => return (false, "") }
+    (s.kind is .File, iso_ms(s.modified.ns))
+}
+
+pub fn traffic_view(cfg: Config, f: Fleet, days: u64, now: i64) -> TrafficView needs { std.sys.Fs } {
+    let c = traffic_connected(cfg, now)
+    let v = TrafficView { connected: c.0, updated_at: c.1.clone(), days: days }
+    let names: Map<str, u64> = Map.new()
+    let mi: u64 = 0
+    while mi < f.monitors.len() { let h = target_host(f.monitors[mi].url); if !names.contains(h) { names.insert(h.clone(), mi) }; mi = mi + 1 }
+    let at: Map<str, u64> = Map.new()
+    let paths = Vec.new<Map<str, u64>>()
+    let agents = Vec.new<Map<str, u64>>()
+    let i = days
+    while i > 0 {
+        i = i - 1
+        let day = iso_ms(now - DAY_NS * i.to_i64())[0..10].clone()
+        let d = load_day(cfg, day)
+        for h in d.hosts.keys() {
+            let a = d.hosts.lookup(h) ?? HostDay {}
+            if !at.contains(h) {
+                let s = SiteTraffic { host: h.clone(), name: h.clone(), group: "Other" }
+                if names.lookup(h) is .Some(k) { s.monitor_id = f.monitors[k].id.clone(); s.name = f.monitors[k].name.clone(); s.group = f.monitors[k].group.clone() }
+                at.insert(h.clone(), v.sites.len())
+                v.sites.push(s)
+                paths.push(Map.new())
+                agents.push(Map.new())
+            }
+            let k = at.lookup(h) ?? 0
+            let s = v.sites[k].clone()
+            s.hits = s.hits + a.hits
+            s.visitors = s.visitors + a.visitors
+            s.bots = s.bots + a.bots
+            s.ai_bots = s.ai_bots + a.ai_bots
+            s.errors = s.errors + a.errors
+            s.red_flags = s.red_flags + a.red_flags
+            s.bytes = s.bytes + a.bytes
+            s.days.push(TrafficPoint { day: day.clone(), hits: a.hits, visitors: a.visitors, bots: a.bots, ai_bots: a.ai_bots, errors: a.errors, red_flags: a.red_flags })
+            v.sites[k] = s
+            let pm = paths[k].clone()
+            for p in a.paths.keys() { pm.insert(p.clone(), (pm.lookup(p) ?? 0) + (a.paths.lookup(p) ?? 0)) }
+            paths[k] = pm
+            let am = agents[k].clone()
+            for p in a.agents.keys() { am.insert(p.clone(), (am.lookup(p) ?? 0) + (a.agents.lookup(p) ?? 0)) }
+            agents[k] = am
+        }
+    }
+    let k: u64 = 0
+    while k < v.sites.len() { v.sites[k].top_paths = top_counts(paths[k], 10); v.sites[k].top_bots = top_counts(agents[k], 10); k = k + 1 }
+    v.sites.sort_by(|a, b| b.hits.cmp(a.hits))
+    let cut = iso_ms(now - DAY_NS * days.to_i64())
+    let flags = load_flags(cfg)
+    let n = flags.len()
+    while n > 0 && v.flags.len() < 100 { n = n - 1; if flags[n].time >= cut { v.flags.push(flags[n].clone()) } }
+    v
+}
+
+test "traffic lines are counted and flagged" {
+    provide { std.sys.SystemFs } {
+        let cfg = Config { traps: TrapCfg { enabled: true, paths: ["/.env"], hosts: ["trap.example"] } }
+        let t = Traffic { today: DayFile { day: "2033-05-18" }, flags: [], dirty: false, saved_at: 0 }
+        let mk = "{\"ts\":2000000000.5,\"request\":{\"remote_ip\":\"1.1.1.1\",\"client_ip\":\"1.1.1.1\",\"host\":\"HOST\",\"uri\":\"URI\",\"headers\":{\"User-Agent\":[\"UA\"]}},\"status\":200,\"size\":10,\"resp_headers\":{\"Content-Type\":[\"CT\"]}}"
+        let go = mk.replace("HOST", "a.example:443").replace("UA", "Mozilla Firefox").replace("CT", "text/html")
+        assert traffic_line(cfg, mut t, go.replace("URI", "/x?q=1"), 0).is_none()
+        assert traffic_line(cfg, mut t, go.replace("URI", "/.env"), 0).is_none()
+        let leak = traffic_line(cfg, mut t, mk.replace("HOST", "a.example").replace("UA", "GPTBot/1").replace("CT", "text/plain").replace("URI", "/.env"), 0) ?? { assert false; return }
+        assert leak.kind == "exposed"
+        let trap = traffic_line(cfg, mut t, mk.replace("HOST", "trap.example").replace("UA", "curl/8").replace("CT", "text/plain").replace("URI", "/.env"), 0) ?? { assert false; return }
+        assert trap.kind == "trap"
+        let a = t.today.hosts.lookup("a.example") ?? HostDay {}
+        assert a.hits == 3
+        assert a.visitors == 1
+        assert a.ai_bots == 1
+        assert a.red_flags == 2
+        assert classify_ua("Mozilla/5.0 (compatible; Googlebot/2.1)").0 == 1
+        assert is_injection("/search?q=1%20union%20select%20x")
+        assert !is_probe_path("/index.html")
+    }
+}
+
+/// A path no person ever sees, listed as off-limits in robots.txt. Crawlers that ignore the rule
+/// walk straight into it.
+pub const LURE_PATH: str = "/internal/backup-2024/"

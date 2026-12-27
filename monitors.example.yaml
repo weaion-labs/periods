@@ -1,0 +1,15 @@
+server:
+  title: Periods
+  subtitle: Uptime, traffic and security
+  metrics: true
+  public_status: false
+storage:
+  retention_days: 90
+monitors:
+  - name: Example
+    group: Core
+    type: http
+    url: https://example.com
+    interval: 1m
+    conditions:
+      - '[STATUS] == 200'
