@@ -38,7 +38,7 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
 - Allowlists/suppressions via `policy` (ignore known IPs/rules).
 - Case workflow: `cases`, `case-show`, `resolve`, `stats`.
 - Local HTML dashboard/report: `report` writes `var/dashboard.html`.
-- Optional local web UI: `web` (or `--web`) binds `127.0.0.1:8787` by default, shows live cases, case detail, and can resolve/reopen cases. Optional token auth (`--auth token`, `SENTHIL_WEB_TOKEN`). Never exposes TLS; use an SSH tunnel or reverse proxy for remote access.
+- Optional local web UI: `web` (or `--web`) binds `127.0.0.1:8787` by default, shows live cases, case detail, and can resolve/reopen cases. Optional token auth (`--auth token`, `SENTHIL_WEB_TOKEN`). Never exposes TLS; use an SSH tunnel or reverse proxy for remote access. Visual language follows blood-lang.org (near-black, blood crimson, OpenMono Kinky and Anton webfonts embedded from the public Blood site).
 - Install helpers: `init` scaffolds config, state dir and user/system systemd units; `service` regenerates units for either mode.
 - Run loop: `run-loop --iterations N` (`0` = run forever; uses configured poll interval between ticks).
 - AI advisor modes: `command` or `local_http` (localhost-only; supports Ollama-style `{"response": "..."}` wrapper and `model` field).
