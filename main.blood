@@ -253,8 +253,7 @@ pub fn now_text() -> str needs { std.sys.Clock } {
 
 pub fn now_wall_text() -> str needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
-    let dt = try { std.time.local(ts)? } catch { _ => std.time.utc(ts) }
-    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+    std.time.format_civil(std.time.utc(ts), "%Y-%m-%dT%H:%M:%SZ")
 }
 
 pub fn now_seconds() -> u64 needs { std.sys.Clock } {
@@ -2248,7 +2247,7 @@ const S = { cases: [], selected: null, filter: 'open' };
 const byId = id => document.getElementById(id);
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
 function count(fn) { return S.cases.filter(fn).length; }
-function fmtTime(v) { const n = Number(v); if (!isFinite(n) || n <= 0) return String(v || ''); const total = Math.floor(n / 1e9); const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600), m = Math.floor((total % 3600) / 60), s = total % 60; if (d > 0) return 't+' + d + 'd ' + h + 'h'; if (h > 0) return 't+' + h + 'h ' + m + 'm'; if (m > 0) return 't+' + m + 'm ' + s + 's'; return 't+' + s + 's'; }
+function fmtTime(v) { if (typeof v === 'string' && v.indexOf('T') > 0) { const dt = new Date(v); if (!isNaN(dt.getTime())) return dt.toLocaleString(); } const n = Number(v); if (!isFinite(n) || n <= 0) return String(v || ''); const total = Math.floor(n / 1e9); const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600), m = Math.floor((total % 3600) / 60), s = total % 60; if (d > 0) return 't+' + d + 'd ' + h + 'h'; if (h > 0) return 't+' + h + 'h ' + m + 'm'; if (m > 0) return 't+' + m + 'm ' + s + 's'; return 't+' + s + 's'; }
 function visible() {
   if (S.filter === 'all') return S.cases;
   if (S.filter === 'open') return S.cases.filter(c => c.status === 'open');
