@@ -31,6 +31,11 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
   - `webhook` (JSON POST via curl, good for local/internal receivers)
   - `ntfy` (typed config; uses curl transport)
   - `gotify` (typed config; uses curl transport)
+- Allowlists/suppressions via `policy` (ignore known IPs/rules).
+- Case workflow: `cases`, `case-show`, `resolve`, `stats`.
+- Local HTML dashboard/report: `report` writes `var/dashboard.html`.
+- Run loop: `run-loop --iterations N` (uses configured poll interval between ticks).
+- AI advisor modes: `command` or `local_http` (localhost-only).
 - Supports optional AI advisor hook (`command` mode): Senthil passes alert JSON to your command and appends its advice to the alert evidence.
 
 ## Project layout
@@ -81,6 +86,10 @@ List cases / stats:
 ```sh
 blood run -- cases --config senthil.json
 blood run -- stats --config senthil.json
+blood run -- case-show --config senthil.json --id <case_id>
+blood run -- resolve --config senthil.json --id <case_id>
+blood run -- report --config senthil.json
+blood run -- run-loop --config senthil.json --iterations 3
 ```
 
 ## Config

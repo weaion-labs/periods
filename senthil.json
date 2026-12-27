@@ -49,7 +49,13 @@
     "enabled": false,
     "mode": "command",
     "command": "",
-    "prompt_file": ""
+    "prompt_file": "",
+    "http_url": ""
   },
-  "honeyports": []
+  "honeyports": [],
+  "policy": {
+    "allow_ips": ["127.0.0.1", "::1"],
+    "suppress_ips": [],
+    "suppress_rules": []
+  }
 }
