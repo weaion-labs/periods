@@ -1880,6 +1880,7 @@ pub fn http_reason(code: u16) -> str {
     if code == 404 { return "Not Found" }
     if code == 405 { return "Method Not Allowed" }
     if code == 415 { return "Unsupported Media Type" }
+    if code == 500 { return "Internal Server Error" }
     "Error"
 }
 
@@ -1919,6 +1920,22 @@ pub fn web_update_case_status(cfg_path: str, id: str, status: str) -> bool needs
         i = i + 1
     }
     if !found { return false }
+    let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, fail_times_by_ip: st.fail_times_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: new_cases }
+    let saved = try { save_state(state_path, next)?; true } catch { _ => false }
+    saved
+}
+
+pub fn web_resolve_all(cfg_path: str) -> bool needs { std.sys.Fs } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { return false } }
+    let state_path = "${cfg.state_dir}/state.json".clone()
+    let st = try { load_state(state_path.clone())? } catch { _ => { return false } }
+    let new_cases = Vec.new<Case>()
+    let i: u64 = 0
+    while i < st.cases.len() {
+        let c = st.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        new_cases.push(Case { id: c.id.clone(), key: c.key.clone(), status: "resolved".clone(), severity: c.severity.clone(), score: c.score, verdict: c.verdict.clone(), title: c.title.clone(), summary: c.summary.clone(), first_seen: c.first_seen.clone(), last_seen: c.last_seen.clone(), count: c.count, evidence: c.evidence.clone(), recommended_next_steps: c.recommended_next_steps.clone() })
+        i = i + 1
+    }
     let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, fail_times_by_ip: st.fail_times_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: new_cases }
     let saved = try { save_state(state_path, next)?; true } catch { _ => false }
     saved
@@ -2005,6 +2022,28 @@ pub fn serve_web_client(fd: std.os.Fd, cfg_path: str, auth_required: bool, token
         let ok = web_update_case_status(cfg_path.clone(), act.id.clone(), act.status.clone())
         if !ok {
             send_http(fd, http_response(404, "application/json", "{\"error\":\"case not found\"}", ""))
+            return
+        }
+        let body = web_state_json(cfg_path, auth_required)
+        send_http(fd, http_response(200, "application/json", body, ""))
+        return
+    }
+    if method == "POST" && path == "/api/resolve-all" {
+        if !web_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let ok = web_resolve_all(cfg_path.clone())
+        if !ok {
+            send_http(fd, http_response(500, "application/json", "{\"error\":\"failed\"}", ""))
             return
         }
         let body = web_state_json(cfg_path, auth_required)
@@ -2229,7 +2268,7 @@ tbody tr.sel td:first-child { padding-left: 10px; }
       <button class='tab' data-f='critical'>Critical <span id='f-critical'>0</span></button>
       <button class='tab' data-f='resolved'>Resolved <span id='f-resolved'>0</span></button>
     </div>
-    <div class='toolbar'><div class='err' id='err'></div></div>
+    <div class='toolbar'><div class='err' id='err'></div><button class='btn' id='resolve-all'>Resolve all open</button></div>
     <div class='grid'>
       <div class='tablewrap'>
         <table>
@@ -2264,6 +2303,7 @@ function renderStats() {
   byId('f-all').textContent = S.cases.length;
   byId('f-critical').textContent = count(c => c.severity === 'critical');
   byId('f-resolved').textContent = count(c => c.status === 'resolved');
+  byId('resolve-all').style.display = count(c => c.status === 'open') > 0 ? '' : 'none';
 }
 function scoreCell(score) {
   const td = el('td'); const wrap = el('div', 'score');
@@ -2339,6 +2379,16 @@ async function load() {
 }
 byId('refresh').addEventListener('click', load);
 byId('logout').addEventListener('click', () => { location.href = '/logout'; });
+byId('resolve-all').addEventListener('click', async () => {
+  if (!confirm('Resolve all open cases?')) return;
+  byId('err').textContent = '';
+  try {
+    const r = await fetch('/api/resolve-all', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (r.status === 401) { location.href = '/login'; return; }
+    if (!r.ok) throw new Error('request failed');
+    const d = await r.json(); S.cases = d.cases || []; S.selected = null; render();
+  } catch (e) { byId('err').textContent = 'action failed'; }
+});
 for (const b of document.querySelectorAll('#filters button')) {
   b.addEventListener('click', () => { S.filter = b.getAttribute('data-f'); for (const x of document.querySelectorAll('#filters button')) x.classList.remove('active'); b.classList.add('active'); render(); });
 }
