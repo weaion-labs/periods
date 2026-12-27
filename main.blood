@@ -78,6 +78,35 @@ pub struct ExportBundle {
 }
 
 @derive(std.Json)
+pub struct WebBundle {
+    host: str,
+    time: str,
+    cases: Vec<Case>,
+}
+
+@derive(std.Json)
+pub struct WebAction {
+    id: str,
+    status: str,
+}
+
+@derive(std.Json)
+pub struct LoginAction {
+    token: str,
+}
+
+pub struct WebReq {
+    method: str,
+    path: str,
+    body: str,
+    content_type: str,
+    cookie: str,
+    origin: str,
+    host: str,
+    auth: str,
+}
+
+@derive(std.Json)
 pub struct AiAdvice {
     verdict: str,
     confidence: str,
@@ -1197,6 +1226,10 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  senthil honey --config <file.json> [--port <n>] [--count <n|0=forever>]\n")?
     std.sys.Stdio.write_out("  senthil canary-init --config <file.json> --name <n> --path <file>\n")?
     std.sys.Stdio.write_out("  senthil canary-check --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil web --config <file.json> [--bind 127.0.0.1:8787] [--auth token|none]\n")?
+    std.sys.Stdio.write_out("  senthil --web --config <file.json> [--bind ...] [--auth token]\n")?
+    std.sys.Stdio.write_out("  senthil init [--dir <dir>] [--mode user|system] [--host <name>] [--bin <path>]\n")?
+    std.sys.Stdio.write_out("  senthil service --config <file.json> --mode user|system [--out <dir>] [--bin <path>]\n")?
 }
 
 pub fn cmd_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -1637,6 +1670,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
         return cmd_canary_check(cfg_path)
     }
+    if cmd == "web" || cmd == "--web" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        let bind = arg_value(args.clone(), "--bind")
+        let auth = arg_value(args.clone(), "--auth")
+        let auth_mode = if auth.is_empty() { "none".clone() } else { auth }
+        if auth_mode != "none" && auth_mode != "token" { std.sys.Stdio.eprintln("senthil: --auth must be none or token"); return 1 }
+        return cmd_web(cfg_path, bind, auth_mode)
+    }
+    if cmd == "init" {
+        let dir = arg_value(args.clone(), "--dir")
+        let mode = arg_value(args.clone(), "--mode")
+        let host = arg_value(args.clone(), "--host")
+        let bin = arg_value(args.clone(), "--bin")
+        let mode2 = if mode.is_empty() { "user".clone() } else { mode }
+        return cmd_init(dir, mode2, host, bin)
+    }
+    if cmd == "service" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        let mode = arg_value(args.clone(), "--mode")
+        let out = arg_value(args.clone(), "--out")
+        let bin = arg_value(args.clone(), "--bin")
+        let mode2 = if mode.is_empty() { "user".clone() } else { mode }
+        return cmd_service_files(cfg_path, mode2, out, bin)
+    }
     std.sys.Stdio.eprintln("senthil: unknown command: ${cmd}")
     let _ = try { print_usage()? } catch { _ => () }
     1
@@ -1688,4 +1745,643 @@ test "canary parser maps modified to touched" {
 test "honey parser extracts source ip" {
     let ev = parse_honeyport_line("honeyport name=fake-ssh port=2222 ip=203.0.113.7 ts=1", "h", "honey")
     assert ev.is_some()
+}
+
+pub fn default_web_req() -> WebReq {
+    WebReq { method: "GET".clone(), path: "/".clone(), body: "".clone(), content_type: "".clone(), cookie: "".clone(), origin: "".clone(), host: "".clone(), auth: "".clone() }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65 && c <= 90 { out.push(char_to_str(c + 32)) } else { out.push(char_to_str(c)) }
+    }
+    out
+}
+
+pub fn find_opt(hay: str, needle: str) -> Option<u64> {
+    let idx: Option<u64> = try { .Some(hay.find(needle.clone())?) } catch { _ => .None }
+    idx
+}
+
+pub fn http_header(head: str, name_lower: str) -> str {
+    for line in head.lines() {
+        let low = ascii_lower(line.clone())
+        if low.starts_with(name_lower.clone()) {
+            let idx = try { line.find(":")? } catch { _ => 0 }
+            if idx > 0 && idx + 1 <= line.len() {
+                return line[(idx+1)..line.len()].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_web_request(text: str) -> WebReq {
+    let req = default_web_req()
+    let sep = find_opt(text.clone(), "\r\n\r\n")
+    let head0 = text.clone()
+    if sep is .Some(i) {
+        head0 = text[0..i].clone()
+        req.body = text[(i+4)..text.len()].clone()
+    }
+    let head = head0.clone()
+    let first = true
+    for line in head.lines() {
+        if first {
+            let parts = split_ws(line)
+            if parts.len() > 0 { req.method = parts.get_cloned(0) ?? "GET" }
+            if parts.len() > 1 {
+                let raw_path = parts.get_cloned(1) ?? "/"
+                let q = find_opt(raw_path.clone(), "?")
+                if q is .Some(qi) { req.path = raw_path[0..qi].clone() } else { req.path = raw_path.clone() }
+            }
+            first = false
+        }
+    }
+    req.content_type = http_header(head.clone(), "content-type:")
+    req.cookie = http_header(head.clone(), "cookie:")
+    req.origin = http_header(head.clone(), "origin:")
+    req.host = http_header(head.clone(), "host:")
+    req.auth = http_header(head, "authorization:")
+    req
+}
+
+pub fn read_web_request(fd: std.os.Fd) -> Option<WebReq> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let header_end: u64 = 0
+    let content_len: u64 = 0
+    let rounds: u64 = 0
+    while rounds < 32 {
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536)? } catch { _ => 0 }
+        if got == 0 { break }
+        let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { _ => return .None }
+        if header_end == 0 {
+            let sep = find_opt(text.clone(), "\r\n\r\n")
+            if sep is .Some(i) {
+                header_end = i + 4
+                let head = text[0..i].clone()
+                let cl = http_header(head, "content-length:")
+                content_len = try { std.num.parse_u64(cl.clone())? } catch { _ => 0 }
+            }
+        }
+        if header_end > 0 && text.len() >= header_end + content_len { break }
+        rounds = rounds + 1
+    }
+    if header_end == 0 { return .None }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { _ => return .None }
+    .Some(parse_web_request(text))
+}
+
+pub fn cookie_value(cookie: str, key: str) -> str {
+    for part in cookie.split(";") {
+        let p = part.trim()
+        let prefix = key.clone()
+        prefix.push("=")
+        if p.starts_with(prefix.clone()) {
+            return p[prefix.len()..p.len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn web_authorized(req: WebReq, auth_required: bool, token: str) -> bool {
+    if !auth_required { return true }
+    let c = cookie_value(req.cookie.clone(), "senthil_token")
+    if c == token { return true }
+    let bearer = "Bearer "
+    if req.auth.starts_with(bearer.clone()) {
+        let got = req.auth[bearer.len()..req.auth.len()].clone()
+        if got == token { return true }
+    }
+    false
+}
+
+pub fn origin_ok(req: WebReq) -> bool {
+    if req.origin.is_empty() { return true }
+    if req.host.is_empty() { return false }
+    req.origin.contains(req.host.clone())
+}
+
+pub fn http_reason(code: u16) -> str {
+    if code == 200 { return "OK" }
+    if code == 302 { return "Found" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 415 { return "Unsupported Media Type" }
+    "Error"
+}
+
+pub fn http_response(code: u16, ctype: str, body: str, extra: str) -> str {
+    let s = "HTTP/1.1 ${code} ${http_reason(code)}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    s.push(extra)
+    s.push("\r\n")
+    s.push(body)
+    s
+}
+
+pub fn send_http(fd: std.os.Fd, resp: str) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(resp))? } catch { _ => () }
+}
+
+pub fn web_state_json(cfg_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => default_config() }
+    let st = try { load_state("${cfg.state_dir}/state.json".clone())? } catch { _ => default_state() }
+    std.json.encode(WebBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone() })
+}
+
+pub fn web_update_case_status(cfg_path: str, id: str, status: str) -> bool needs { std.sys.Fs } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { return false } }
+    let state_path = "${cfg.state_dir}/state.json".clone()
+    let st = try { load_state(state_path.clone())? } catch { _ => { return false } }
+    let new_cases = Vec.new<Case>()
+    let found = false
+    let i: u64 = 0
+    while i < st.cases.len() {
+        let c = st.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.id == id {
+            new_cases.push(Case { id: c.id.clone(), key: c.key.clone(), status: status.clone(), severity: c.severity.clone(), score: c.score, verdict: c.verdict.clone(), title: c.title.clone(), summary: c.summary.clone(), first_seen: c.first_seen.clone(), last_seen: c.last_seen.clone(), count: c.count, evidence: c.evidence.clone(), recommended_next_steps: c.recommended_next_steps.clone() })
+            found = true
+        } else {
+            new_cases.push(c)
+        }
+        i = i + 1
+    }
+    if !found { return false }
+    let next = State { offset_by_source: st.offset_by_source, fail_count_by_ip: st.fail_count_by_ip, fail_times_by_ip: st.fail_times_by_ip, last_alert_by_case: st.last_alert_by_case, seen_event_keys: st.seen_event_keys, cases: new_cases }
+    let saved = try { save_state(state_path, next)?; true } catch { _ => false }
+    saved
+}
+
+pub fn serve_web_client(fd: std.os.Fd, cfg_path: str, auth_required: bool, token: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let req_opt = read_web_request(fd)
+    if req_opt is .None {
+        send_http(fd, http_response(400, "text/plain", "bad request", ""))
+        return
+    }
+    let req = req_opt ?? default_web_req()
+    let method = req.method.clone()
+    let path = req.path.clone()
+
+    if method == "GET" && path == "/" {
+        if !web_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(302, "text/plain", "", "Location: /login\r\n"))
+            return
+        }
+        send_http(fd, http_response(200, "text/html; charset=utf-8", web_dashboard_html(), ""))
+        return
+    }
+    if method == "GET" && path == "/login" {
+        if !auth_required {
+            send_http(fd, http_response(302, "text/plain", "", "Location: /\r\n"))
+            return
+        }
+        send_http(fd, http_response(200, "text/html; charset=utf-8", web_login_html(), ""))
+        return
+    }
+    if method == "GET" && path == "/logout" {
+        send_http(fd, http_response(302, "text/plain", "", "Location: /login\r\nSet-Cookie: senthil_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\n"))
+        return
+    }
+    if method == "POST" && path == "/api/login" {
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let act = try { std.json.decode<LoginAction>(req.body.clone())? } catch { _ => LoginAction { token: "".clone() } }
+        if !auth_required {
+            send_http(fd, http_response(200, "application/json", "{\"ok\":true}", ""))
+            return
+        }
+        if act.token == token {
+            send_http(fd, http_response(200, "application/json", "{\"ok\":true}", "Set-Cookie: senthil_token=${token}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+        } else {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"invalid token\"}", ""))
+        }
+        return
+    }
+    if method == "GET" && path == "/api/state" {
+        if !web_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        let body = web_state_json(cfg_path)
+        send_http(fd, http_response(200, "application/json", body, ""))
+        return
+    }
+    if method == "POST" && path == "/api/resolve" {
+        if !web_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let act = try { std.json.decode<WebAction>(req.body.clone())? } catch { _ => WebAction { id: "".clone(), status: "".clone() } }
+        if act.id.is_empty() || (act.status != "resolved" && act.status != "open") {
+            send_http(fd, http_response(400, "application/json", "{\"error\":\"bad action\"}", ""))
+            return
+        }
+        let ok = web_update_case_status(cfg_path.clone(), act.id.clone(), act.status.clone())
+        if !ok {
+            send_http(fd, http_response(404, "application/json", "{\"error\":\"case not found\"}", ""))
+            return
+        }
+        let body = web_state_json(cfg_path)
+        send_http(fd, http_response(200, "application/json", body, ""))
+        return
+    }
+    send_http(fd, http_response(404, "application/json", "{\"error\":\"not found\"}", ""))
+}
+
+pub fn token_chars_ok(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    for c in tok.chars() {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn split_bind(bind: str) -> (str, u16) {
+    let parts = bind.split(":")
+    if parts.len() < 2 { return ("".clone(), 0) }
+    let host = parts.get_cloned(0) ?? ""
+    let port_s = parts.get_cloned(1) ?? "0"
+    let p = try { std.num.parse_u64(port_s)? } catch { _ => 0 }
+    if p > 65535 { return ("".clone(), 0) }
+    (host, p.to_u16())
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+pub fn cmd_web(cfg_path: str, bind: str, auth_mode: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    let _ = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let bind_s = if bind.is_empty() { "127.0.0.1:8787".clone() } else { bind.clone() }
+    let hp = split_bind(bind_s.clone())
+    let host = hp.0.clone()
+    let port = hp.1
+    if host.is_empty() || port == 0 {
+        std.sys.Stdio.eprintln("senthil: bad --bind (use host:port, IPv4): ${bind_s}")
+        return 1
+    }
+    let auth_required = auth_mode == "token"
+    if !auth_required && !is_loopback_host(host.clone()) {
+        std.sys.Stdio.eprintln("senthil: refusing non-loopback bind without --auth token")
+        return 1
+    }
+    let token0 = std.sys.Env.var("SENTHIL_WEB_TOKEN") ?? ""
+    let token = token0.trim()
+    if auth_required && !token_chars_ok(token.clone()) {
+        std.sys.Stdio.eprintln("senthil: SENTHIL_WEB_TOKEN must be non-empty (letters, digits, - _ . ~)")
+        return 1
+    }
+    let addr = if host == "localhost" { std.sys.SocketAddr.localhost(port) } else if host == "0.0.0.0" { std.sys.SocketAddr.unspecified(port) } else {
+        try { std.sys.SocketAddr.parse_ip(host.clone(), port)? } catch { _ => return 1 }
+    }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to bind ${host}:${port}"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let auth_note = if auth_required { "token".clone() } else { "none (loopback)".clone() }
+    let _ = try { std.sys.Stdio.write_out("senthil web: http://${host}:${port} auth=${auth_note}\n")? } catch { _ => () }
+    loop {
+        let client = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        serve_web_client(client, cfg_path.clone(), auth_required, token.clone())
+        std.sys.Net.close_quiet(move client)
+    }
+    0
+}
+
+pub fn web_dashboard_html() -> str {
+    r#"<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Senthil</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; background: #0a0f1e; color: #e7ecff; }
+.top { display: flex; justify-content: space-between; align-items: center; padding: 20px 24px 10px; gap: 16px; }
+.brand { font-size: 24px; font-weight: 800; letter-spacing: 0.12em; }
+.sub { color: #8f9dc9; font-size: 13px; margin-top: 4px; }
+.cards { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 12px; padding: 14px 24px; }
+.card { background: #121a31; border: 1px solid #25315a; border-radius: 14px; padding: 14px 16px; }
+.card .num { font-size: 30px; font-weight: 800; line-height: 1; }
+.card .lbl { color: #8f9dc9; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; margin-top: 8px; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 0 24px 12px; flex-wrap: wrap; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn { background: #1a2445; color: #dbe4ff; border: 1px solid #2d3b6d; border-radius: 9px; padding: 7px 11px; font-size: 12px; cursor: pointer; }
+.btn:hover { background: #22305c; }
+.btn.primary { background: #3557c9; border-color: #4b70ec; color: white; }
+.btn.danger { background: #5b1a29; border-color: #8e2f43; color: #ffd7df; }
+.btn.active { background: #3557c9; border-color: #4b70ec; color: white; }
+main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 0.9fr); gap: 16px; padding: 0 24px 24px; align-items: start; }
+.tablewrap { background: #121a31; border: 1px solid #25315a; border-radius: 14px; overflow: hidden; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 10px 12px; border-bottom: 1px solid #202b4e; text-align: left; font-size: 12px; vertical-align: top; }
+th { color: #8f9dc9; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: #18213d; }
+tbody tr.sel { background: #1b2a55; }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.critical { background: #5b1020; color: #ffb3c1; }
+.high { background: #5a2a10; color: #ffd1a6; }
+.medium { background: #4a3f10; color: #ffe89a; }
+.low { background: #163a2a; color: #b7f0d0; }
+.info { background: #243055; color: #c8d6ff; }
+.case-title { font-weight: 650; color: #eef2ff; }
+.case-id { color: #7f8dbb; font-size: 10px; margin-top: 3px; word-break: break-all; }
+.detail { background: #121a31; border: 1px solid #25315a; border-radius: 14px; padding: 16px; min-height: 220px; }
+.detail h2 { margin: 0 0 4px; font-size: 16px; }
+.meta { color: #8f9dc9; font-size: 12px; margin-bottom: 12px; line-height: 1.5; }
+.section { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #8f9dc9; margin: 14px 0 6px; }
+ul { margin: 0; padding-left: 18px; }
+li { font-size: 12px; line-height: 1.55; color: #dbe4ff; margin-bottom: 5px; word-break: break-word; }
+.empty { color: #8f9dc9; padding: 28px 14px; font-size: 13px; }
+.err { color: #ffb3c1; font-size: 12px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class='top'>
+  <div><div class='brand'>SENTHIL</div><div class='sub' id='host'>loading...</div></div>
+  <div class='filters'><button class='btn' id='refresh'>Refresh</button><button class='btn' id='logout'>Logout</button></div>
+</div>
+<div class='cards'>
+  <div class='card'><div class='num' id='c-total'>0</div><div class='lbl'>Cases</div></div>
+  <div class='card'><div class='num' id='c-open'>0</div><div class='lbl'>Open</div></div>
+  <div class='card'><div class='num' id='c-critical'>0</div><div class='lbl'>Critical</div></div>
+  <div class='card'><div class='num' id='c-high'>0</div><div class='lbl'>High</div></div>
+</div>
+<div class='toolbar'>
+  <div class='filters' id='filters'>
+    <button class='btn active' data-f='open'>Open</button>
+    <button class='btn' data-f='all'>All</button>
+    <button class='btn' data-f='critical'>Critical</button>
+    <button class='btn' data-f='resolved'>Resolved</button>
+  </div>
+  <div class='err' id='err'></div>
+</div>
+<main>
+  <div class='tablewrap'>
+    <table>
+      <thead><tr><th>Severity</th><th>Verdict</th><th>Score</th><th>Status</th><th>Case</th></tr></thead>
+      <tbody id='rows'></tbody>
+    </table>
+  </div>
+  <aside class='detail' id='detail'><div class='empty'>Select a case to see details.</div></aside>
+</main>
+<script>
+const S = { cases: [], selected: null, filter: 'open' };
+const byId = id => document.getElementById(id);
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+function count(fn) { return S.cases.filter(fn).length; }
+function visible() {
+  if (S.filter === 'all') return S.cases;
+  if (S.filter === 'open') return S.cases.filter(c => c.status === 'open');
+  if (S.filter === 'critical') return S.cases.filter(c => c.severity === 'critical');
+  if (S.filter === 'resolved') return S.cases.filter(c => c.status === 'resolved');
+  return S.cases;
+}
+function renderCards() {
+  byId('c-total').textContent = S.cases.length;
+  byId('c-open').textContent = count(c => c.status === 'open');
+  byId('c-critical').textContent = count(c => c.severity === 'critical');
+  byId('c-high').textContent = count(c => c.severity === 'high');
+}
+function renderRows() {
+  const tbody = byId('rows');
+  tbody.replaceChildren();
+  const rows = visible();
+  if (rows.length === 0) {
+    const tr = el('tr'); const td = el('td', 'empty', 'No cases in this view.'); td.colSpan = 5; tr.appendChild(td); tbody.appendChild(tr); return;
+  }
+  for (const c of rows) {
+    const tr = el('tr'); if (c.id === S.selected) tr.className = 'sel';
+    const td1 = el('td'); td1.appendChild(el('span', 'pill ' + c.severity, c.severity));
+    const td2 = el('td', '', c.verdict);
+    const td3 = el('td', '', c.score);
+    const td4 = el('td', '', c.status);
+    const td5 = el('td'); td5.appendChild(el('div', 'case-title', c.title)); td5.appendChild(el('div', 'case-id', c.id));
+    tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3); tr.appendChild(td4); tr.appendChild(td5);
+    tr.addEventListener('click', () => { S.selected = c.id; render(); });
+    tbody.appendChild(tr);
+  }
+}
+function renderDetail() {
+  const d = byId('detail'); d.replaceChildren();
+  const c = S.cases.find(x => x.id === S.selected);
+  if (!c) { d.appendChild(el('div', 'empty', 'Select a case to see details.')); return; }
+  d.appendChild(el('h2', '', c.title));
+  const m1 = el('div', 'meta', 'id: ' + c.id + ' · severity: ' + c.severity + ' · verdict: ' + c.verdict + ' · score: ' + c.score);
+  d.appendChild(m1);
+  d.appendChild(el('div', 'meta', 'status: ' + c.status + ' · hits: ' + c.count + ' · first: ' + c.first_seen + ' · last: ' + c.last_seen));
+  if (c.summary && c.summary !== c.title) d.appendChild(el('div', 'meta', c.summary));
+  d.appendChild(el('div', 'section', 'Evidence'));
+  const ev = el('ul'); const evs = c.evidence || [];
+  if (evs.length === 0) ev.appendChild(el('li', '', 'No evidence recorded.')); else for (const x of evs) ev.appendChild(el('li', '', x));
+  d.appendChild(ev);
+  d.appendChild(el('div', 'section', 'Recommended next steps'));
+  const steps = el('ul'); const ss = c.recommended_next_steps || [];
+  if (ss.length === 0) steps.appendChild(el('li', '', 'Review the case.')); else for (const x of ss) steps.appendChild(el('li', '', x));
+  d.appendChild(steps);
+  const btn = el('button', 'btn ' + (c.status === 'open' ? 'primary' : ''), c.status === 'open' ? 'Resolve case' : 'Reopen case');
+  btn.style.marginTop = '16px';
+  btn.addEventListener('click', () => act(c.id, c.status === 'open' ? 'resolved' : 'open'));
+  d.appendChild(btn);
+}
+function render() { renderCards(); renderRows(); renderDetail(); }
+async function act(id, status) {
+  byId('err').textContent = '';
+  try {
+    const r = await fetch('/api/resolve', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, status }) });
+    if (r.status === 401) { location.href = '/login'; return; }
+    if (!r.ok) throw new Error('request failed');
+    const d = await r.json(); S.cases = d.cases || []; render();
+  } catch (e) { byId('err').textContent = 'Action failed'; }
+}
+async function load() {
+  byId('err').textContent = '';
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store', credentials: 'same-origin' });
+    if (r.status === 401) { location.href = '/login'; return; }
+    if (!r.ok) throw new Error('request failed');
+    const d = await r.json();
+    S.cases = d.cases || [];
+    byId('host').textContent = (d.host || '') + ' · updated ' + new Date().toLocaleTimeString();
+    if (!S.selected) { const first = visible()[0] || S.cases[0]; if (first) S.selected = first.id; }
+    render();
+  } catch (e) { byId('host').textContent = 'connection lost, retrying...'; }
+}
+byId('refresh').addEventListener('click', load);
+byId('logout').addEventListener('click', () => { location.href = '/logout'; });
+for (const b of document.querySelectorAll('#filters button')) {
+  b.addEventListener('click', () => { S.filter = b.getAttribute('data-f'); for (const x of document.querySelectorAll('#filters button')) x.classList.remove('active'); b.classList.add('active'); render(); });
+}
+setInterval(load, 5000);
+load();
+</script>
+</body>
+</html>"#.clone()
+}
+
+pub fn web_login_html() -> str {
+    r#"<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>Senthil login</title>
+<style>
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0f1e; color: #e7ecff; font-family: ui-sans-serif, system-ui, sans-serif; }
+.box { width: min(380px, 90vw); background: #121a31; border: 1px solid #25315a; border-radius: 16px; padding: 24px; }
+.brand { font-size: 22px; font-weight: 800; letter-spacing: 0.12em; margin-bottom: 6px; }
+p { color: #8f9dc9; font-size: 13px; line-height: 1.5; }
+input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 9px; border: 1px solid #2d3b6d; background: #0c1327; color: #e7ecff; font-size: 14px; }
+button { margin-top: 12px; width: 100%; padding: 10px 12px; border-radius: 9px; border: 1px solid #4b70ec; background: #3557c9; color: white; font-weight: 650; cursor: pointer; }
+.err { color: #ffb3c1; font-size: 12px; min-height: 16px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<form class='box' id='form'>
+  <div class='brand'>SENTHIL</div>
+  <p>Enter the dashboard token from SENTHIL_WEB_TOKEN.</p>
+  <input id='token' type='password' autocomplete='off' placeholder='Access token' autofocus>
+  <button type='submit'>Unlock dashboard</button>
+  <div class='err' id='err'></div>
+</form>
+<script>
+const f = document.getElementById('form');
+f.addEventListener('submit', async e => {
+  e.preventDefault();
+  document.getElementById('err').textContent = '';
+  const token = document.getElementById('token').value;
+  try {
+    const r = await fetch('/api/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+    if (r.ok) { location.href = '/'; return; }
+    document.getElementById('err').textContent = 'Invalid token';
+  } catch (e) { document.getElementById('err').textContent = 'Login failed'; }
+});
+</script>
+</body>
+</html>"#.clone()
+}
+
+pub fn abs_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    let pwd = std.sys.Env.var("PWD") ?? "."
+    std.path.join(pwd, path)
+}
+
+pub fn scaffold_config(host: str, state_dir: str) -> Config {
+    Config {
+        name: "senthil".clone(),
+        host: host.clone(),
+        poll_seconds: 5,
+        state_dir: state_dir.clone(),
+        sources: [
+            SourceCfg { name: "auth-journal".clone(), kind: "command".clone(), path: "".clone(), command: "journalctl -u ssh --since '2 minutes ago' --no-pager".clone(), parser: "sshd".clone() }
+        ],
+        alerts: AlertsCfg {
+            dedup_window_seconds: 300,
+            channels: [
+                ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "high".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() },
+                ChannelCfg { name: "local-file".clone(), kind: "file".clone(), min_severity: "info".clone(), path: "${state_dir}/alerts.jsonl".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0, url: "".clone(), topic: "".clone(), token: "".clone(), transport: "exec".clone(), title_prefix: "".clone() }
+            ],
+        },
+        ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone(), http_url: "".clone(), model: "".clone() },
+        honeyports: [
+            HoneyCfg { name: "fake-ssh".clone(), port: 22222, banner: "SSH-2.0-OpenSSH_9.6\r\n".clone() }
+        ],
+        policy: PolicyCfg { allow_ips: ["127.0.0.1".clone(), "::1".clone()], suppress_ips: [], suppress_rules: [] },
+    }
+}
+
+pub fn unit_text(mode: str, bin_path: str, cfg_abs: str, state_abs: str, port: u16, honey: bool) -> str {
+    let s = "[Unit]\nDescription=Senthil observe-only security sentinel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n"
+    if mode == "system" { s.push("User=senthil\nGroup=senthil\n") }
+    let exec = if honey { "${bin_path} honey --config ${cfg_abs} --port ${port} --count 0" } else { "${bin_path} run-loop --config ${cfg_abs} --iterations 0" }
+    s.push("ExecStart=${exec}\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\nPrivateTmp=yes\n")
+    if mode == "system" { s.push("ProtectSystem=strict\nProtectHome=yes\n") }
+    s.push("ReadWritePaths=${state_abs}\n\n[Install]\n")
+    if mode == "system" { s.push("WantedBy=multi-user.target\n") } else { s.push("WantedBy=default.target\n") }
+    s
+}
+
+pub fn write_service_units(cfg: Config, cfg_abs: str, mode: str, out_dir: str, bin_path: str) -> bool needs { std.sys.Fs } {
+    let _ = try { ensure_dir(out_dir.clone())? } catch { _ => { return false } }
+    let cfg_dir = std.path.parent(cfg_abs.clone()) ?? "."
+    let state_abs = if cfg.state_dir.starts_with("/") { cfg.state_dir.clone() } else { std.path.join(cfg_dir, cfg.state_dir.clone()) }
+    let main_unit = unit_text(mode.clone(), bin_path.clone(), cfg_abs.clone(), state_abs.clone(), 0, false)
+    let ok1 = try { write_text_file("${out_dir}/senthil.service".clone(), main_unit)?; true } catch { _ => false }
+    if !ok1 { return false }
+    if cfg.honeyports.len() > 0 {
+        let hp = cfg.honeyports.get_cloned(0) ?? HoneyCfg { name: "honey".clone(), port: 0, banner: "".clone() }
+        if hp.port > 0 {
+            let hunit = unit_text(mode, bin_path, cfg_abs, state_abs, hp.port, true)
+            let _ = try { write_text_file("${out_dir}/senthil-honey.service".clone(), hunit)?; () } catch { _ => return false }
+        }
+    }
+    true
+}
+
+pub fn cmd_init(dir_arg: str, mode: str, host_arg: str, bin_arg: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if mode != "user" && mode != "system" { std.sys.Stdio.eprintln("senthil: --mode must be user or system"); return 1 }
+    let dir0 = if dir_arg.is_empty() { ".".clone() } else { dir_arg.clone() }
+    let dir = abs_path(dir0)
+    let _ = try { ensure_dir(dir.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: cannot create ${dir}"); return 1 } }
+    let host = if !host_arg.is_empty() { host_arg.clone() } else { std.sys.Env.var("HOSTNAME") ?? "server" }
+    let state_dir = std.path.join(dir.clone(), "var".clone())
+    let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
+    let cfg = scaffold_config(host.trim().clone(), state_dir.clone())
+    let encoded = std.json.encode(cfg.clone())
+    let pretty = try { std.json.format_pretty(encoded.clone())? } catch { _ => encoded }
+    let cfg_abs = "${dir}/senthil.json".clone()
+    let _ = try { write_text_file(cfg_abs.clone(), pretty)? } catch { _ => { std.sys.Stdio.eprintln("senthil: cannot write config"); return 1 } }
+    let bin_path = if !bin_arg.is_empty() { bin_arg.clone() } else if mode == "system" { "/usr/local/bin/senthil".clone() } else { "%h/.local/bin/senthil".clone() }
+    let unit_dir = std.path.join(dir.clone(), "systemd".clone())
+    if !write_service_units(cfg.clone(), cfg_abs.clone(), mode.clone(), unit_dir.clone(), bin_path.clone()) {
+        std.sys.Stdio.eprintln("senthil: failed to write service units")
+        return 1
+    }
+    let _ = try { std.sys.Stdio.write_out("init: config -> ${cfg_abs}\n")? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out("init: state  -> ${state_dir}\n")? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out("init: units  -> ${unit_dir}\n")? } catch { _ => () }
+    if mode == "system" {
+        let _ = try { std.sys.Stdio.write_out("next: sudo cp ${unit_dir}/*.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now senthil.service senthil-honey.service\n")? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("note: create a dedicated system user/group 'senthil' and give it read access to the journal/logs first.\n")? } catch { _ => () }
+    } else {
+        let _ = try { std.sys.Stdio.write_out("next: cp ${unit_dir}/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now senthil.service senthil-honey.service\n")? } catch { _ => () }
+    }
+    0
+}
+
+pub fn cmd_service_files(cfg_path: str, mode: str, out_arg: str, bin_arg: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if mode != "user" && mode != "system" { std.sys.Stdio.eprintln("senthil: --mode must be user or system"); return 1 }
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let out0 = if out_arg.is_empty() { ".".clone() } else { out_arg.clone() }
+    let out_dir = abs_path(out0)
+    let cfg_abs = abs_path(cfg_path.clone())
+    let bin_path = if !bin_arg.is_empty() { bin_arg.clone() } else if mode == "system" { "/usr/local/bin/senthil".clone() } else { "%h/.local/bin/senthil".clone() }
+    if !write_service_units(cfg.clone(), cfg_abs, mode.clone(), out_dir.clone(), bin_path) {
+        std.sys.Stdio.eprintln("senthil: failed to write service units")
+        return 1
+    }
+    let _ = try { std.sys.Stdio.write_out("units written to ${out_dir} (mode=${mode})\n")? } catch { _ => () }
+    0
 }

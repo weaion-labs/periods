@@ -38,6 +38,8 @@ Blood is early pre-alpha. Senthil v1 keeps the risky parts out: no privileged ac
 - Allowlists/suppressions via `policy` (ignore known IPs/rules).
 - Case workflow: `cases`, `case-show`, `resolve`, `stats`.
 - Local HTML dashboard/report: `report` writes `var/dashboard.html`.
+- Optional local web UI: `web` (or `--web`) binds `127.0.0.1:8787` by default, shows live cases, case detail, and can resolve/reopen cases. Optional token auth (`--auth token`, `SENTHIL_WEB_TOKEN`). Never exposes TLS; use an SSH tunnel or reverse proxy for remote access.
+- Install helpers: `init` scaffolds config, state dir and user/system systemd units; `service` regenerates units for either mode.
 - Run loop: `run-loop --iterations N` (`0` = run forever; uses configured poll interval between ticks).
 - AI advisor modes: `command` or `local_http` (localhost-only; supports Ollama-style `{"response": "..."}` wrapper and `model` field).
 - Optional AI advice is appended to alert evidence; AI never takes actions.
@@ -115,6 +117,26 @@ Canary files:
 blood run -- canary-init --config senthil.json --name aws-demo --path ./canary.txt
 blood run -- canary-check --config senthil.json
 ```
+
+Local web UI:
+
+```sh
+blood run -- web --config senthil.json --bind 127.0.0.1:8787
+# from your laptop: ssh -L 8787:127.0.0.1:8787 my-server
+# optional token auth (required for any non-loopback bind):
+SENTHIL_WEB_TOKEN=change-me blood run -- web --config senthil.json --auth token
+# senthil --web --config senthil.json is accepted too
+```
+
+Scaffold a user or system install:
+
+```sh
+blood run -- init --dir ./senthil --mode user --host my-server
+blood run -- init --dir ./senthil --mode system --host my-server
+blood run -- service --config ./senthil/senthil.json --mode system --out ./units
+```
+
+`init` writes `senthil.json`, `var/`, and `systemd/senthil.service` plus `systemd/senthil-honey.service` when a honeyport is configured. It does not start or install anything.
 
 ## Config
 
@@ -228,7 +250,9 @@ This keeps provider credentials and TLS outside the Blood binary.
 
 ## Deployment notes
 
-Example systemd units are in `deploy/senthil.service` and `deploy/senthil-honey.service`. Adjust binary/config paths first.
+Use `senthil init --mode user` for a no-sudo install under your home (recommended on a small VPS). Use `--mode system` for a dedicated `senthil` system user with `/etc/systemd/system` units; that install needs sudo and log access grants. Generated units are written to `<dir>/systemd/`; copy them into the user or system systemd directory and enable.
+
+Static example units are also in `deploy/senthil.service` and `deploy/senthil-honey.service`. Adjust binary/config paths first.
 
 - Run as a dedicated unprivileged user (`senthil`).
 - Give read-only access to only the logs you need.
@@ -236,3 +260,5 @@ Example systemd units are in `deploy/senthil.service` and `deploy/senthil-honey.
 - Honeyport binds `0.0.0.0:<port>`. Run it only on ports that are genuinely unused. It sends one banner and closes the connection; it does not read payload or execute anything.
 - `run-loop` writes `heartbeat.json` each tick; watch that file (or this process) externally.
 - Senthil never blocks or changes firewall rules.
+- Web UI binds loopback by default. Non-loopback binds require `--auth token`; still use an SSH tunnel or TLS reverse proxy because the server speaks plain HTTP.
+- System mode is observe-only too. Do not run the whole service as root.
