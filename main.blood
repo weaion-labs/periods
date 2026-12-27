@@ -251,6 +251,12 @@ pub fn now_text() -> str needs { std.sys.Clock } {
     std.text.show(std.sys.Clock.now())
 }
 
+pub fn now_wall_text() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { _ => std.time.utc(ts) }
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+}
+
 pub fn now_seconds() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000000
 }
@@ -633,7 +639,8 @@ pub fn make_case_id(host: str, rule_id: str, ip: str, t: str) -> str {
     id.push("-")
     if ip.is_empty() { id.push("unknown") } else { id.push(ip) }
     id.push("-")
-    id.push(t)
+    let stamp = t.replace(" ", "T").replace(":", "")
+    id.push(stamp)
     id
 }
 
@@ -757,8 +764,9 @@ pub fn mark_alerted(mut state: State, case_id: str, now_sec: u64) {
 }
 
 pub fn alert_from_case(host: str, c: Case, t: str) -> Alert {
+    let stamp = t.replace(" ", "T").replace(":", "")
     Alert {
-        id: "alert-${t}-${c.id}".clone(),
+        id: "alert-${stamp}-${c.id}".clone(),
         case_id: c.id.clone(),
         time: t.clone(),
         host: host.clone(),
@@ -1056,7 +1064,7 @@ pub fn save_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoE
 pub fn write_heartbeat(cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
     let hb = Heartbeat {
         host: cfg.host.clone(),
-        time: now_text(),
+        time: now_wall_text(),
         last_run_seconds: now_seconds(),
         status: "ok".clone(),
     }
@@ -1100,7 +1108,7 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
             let f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
             let suppressed = is_suppressed(policy.clone(), f.clone())
             if !suppressed && severity_rank(f.severity.clone()) >= 2 {
-            let t = now_text()
+            let t = now_wall_text()
             let c = upsert_case(mut state, host.clone(), f, t.clone())
             if should_alert_now(state.clone(), c.id.clone(), c.severity.clone(), dedup_window_seconds, now_sec) {
                 let a0 = alert_from_case(host.clone(), c, t)
@@ -1426,7 +1434,7 @@ pub fn cmd_export(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
     let state_path = "${cfg.state_dir}/state.json"
     let st = try { load_state(state_path)? } catch { _ => default_state() }
-    let bundle = ExportBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone() }
+    let bundle = ExportBundle { host: cfg.host.clone(), time: now_wall_text(), cases: st.cases.clone() }
     let out = "${cfg.state_dir}/export.json"
     let _ = try { ensure_dir(cfg.state_dir.clone())? } catch { _ => () }
     let _ = try { write_text_file(out.clone(), std.json.encode(bundle))? } catch { _ => { std.sys.Stdio.eprintln("senthil: failed to write export"); return 1 } }
@@ -1891,7 +1899,7 @@ pub fn send_http(fd: std.os.Fd, resp: str) needs { std.sys.Net } {
 pub fn web_state_json(cfg_path: str, auth_required: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => default_config() }
     let st = try { load_state("${cfg.state_dir}/state.json".clone())? } catch { _ => default_state() }
-    std.json.encode(WebBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone(), auth: auth_required })
+    std.json.encode(WebBundle { host: cfg.host.clone(), time: now_wall_text(), cases: st.cases.clone(), auth: auth_required })
 }
 
 pub fn web_update_case_status(cfg_path: str, id: str, status: str) -> bool needs { std.sys.Fs } {
