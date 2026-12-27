@@ -1,0 +1,87 @@
+name: periods
+host: my-server
+poll_seconds: 5
+state_dir: ./var
+public_status: false
+sources:
+  - name: auth-journal
+    kind: command
+    path: ""
+    command: "journalctl -u ssh --since '2 minutes ago' --no-pager"
+    parser: sshd
+alerts:
+  dedup_window_seconds: 300
+  channels:
+    - name: local-file
+      kind: file
+      min_severity: info
+      path: ./var/alerts.jsonl
+      command: ""
+      pass_payload_stdin: false
+      rate_limit_per_hour: 0
+      url: ""
+      topic: ""
+      token: ""
+      transport: exec
+      title_prefix: ""
+    - name: phone-ntfy
+      kind: ntfy
+      min_severity: high
+      path: ""
+      command: ""
+      pass_payload_stdin: false
+      rate_limit_per_hour: 30
+      url: https://ntfy.example.com
+      topic: ${PERIODS_NTFY_TOPIC}
+      token: ""
+      transport: exec
+      title_prefix: "[periods]"
+ai:
+  enabled: false
+  mode: command
+  command: ""
+  prompt_file: ""
+  http_url: ""
+  model: ""
+honeyports: []
+policy:
+  allow_ips: ["127.0.0.1"]
+  suppress_ips: []
+  suppress_rules: []
+monitors:
+  - id: example-web
+    name: Example Web
+    group: projects
+    description: Example HTTPS check
+    type: https
+    url: https://example.com/
+    method: GET
+    interval: 60
+    timeout: 10
+    conditions:
+      - "[STATUS] == any(200, 301, 302)"
+      - "[RESPONSE_TIME] < 2000"
+    tags: []
+    paused: false
+    degraded_threshold_ms: 1500
+analytics:
+  enabled: true
+  log_path: /var/log/caddy/access.json
+  format: caddy_json
+traps:
+  enabled: true
+  paths:
+    - /.env
+    - /.git/config
+    - /wp-login.php
+    - /admin
+    - /phpmyadmin
+  banner: Periods trap
+maintenance:
+  - id: nightly
+    name: Nightly maintenance
+    description: Suppress one monitor during backups
+    start: "22:00"
+    end: "02:00"
+    days: [mon, tue, wed, thu, fri, sat, sun]
+    targets: [group:projects]

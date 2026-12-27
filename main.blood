@@ -27,6 +27,9 @@ pub struct ChannelCfg {
     token: str,
     transport: str,
     title_prefix: str,
+    from_addr: str = "",
+    username: str = "",
+    to_addrs: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -154,6 +157,8 @@ pub struct Config {
     monitors: Option<Vec<MonitorCfg>> = .None,
     analytics: Option<AnalyticsCfg> = .None,
     traps: Option<TrapCfg> = .None,
+    maintenance: Option<Vec<MaintenanceCfg>> = .None,
+    public_status: bool = false,
 }
 
 @derive(std.Json)
@@ -1146,12 +1151,29 @@ pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.
         dispatch_webhook(a.clone(), ch)?
         return
     }
+    if ch.kind == "discord" {
+        dispatch_discord(a.clone(), ch)?
+        return
+    }
+    if ch.kind == "slack" {
+        dispatch_slack(a.clone(), ch)?
+        return
+    }
+    if ch.kind == "telegram" {
+        dispatch_telegram(a.clone(), ch)?
+        return
+    }
+    if ch.kind == "email" {
+        dispatch_email(a.clone(), ch)?
+        return
+    }
     // unknown channel type: ignore
 }
 
 pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
-    std.json.decode<Config>(text)?
+    let json_text = config_text_to_json(path.clone(), text)
+    std.json.decode<Config>(json_text)?
 }
 
 pub fn load_state(path: str) -> State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {

@@ -56,7 +56,11 @@ Blood is early pre-alpha. Periods v1 keeps the risky parts out: no privileged ac
 - **Incidents**: a monitor transition to down opens an incident and sends an alert; recovery resolves it. Incidents are resolved/reopened from the dashboard or API.
 - **Traffic analytics**: reads Caddy JSON access logs incrementally, aggregates per host, classifies humans vs bots vs AI crawlers, tracks hits/visitors/errors, top paths and top bot names, and detects sensitive-path probes, likely exposure, injection-like requests, and high-volume IPs.
 - **Web traps**: configured decoy paths (`/.env`, `/.git/config`, `/wp-login.php`, `/admin`, `/phpmyadmin`) return harmless fake data when routed to Periods. Trap hits from access logs become security cases.
-- **Config tab**: edit, validate, save, reload, and restore the previous config from the dashboard. Saves are validated before replacing the file and a `.bak` copy is kept. Changes apply on the next sentinel tick.
+- **Config tab**: edit, validate, save, reload, and restore the previous config from the dashboard. JSON and YAML config files are supported (detected by `.yaml`/`.yml`). Saves are validated before replacing the file and a `.bak` copy is kept. Changes apply on the next sentinel tick.
+- **More channels**: `discord`, `slack`, `telegram`, and `email` (via `curl`) join `stdout`, `file`, `exec`, `webhook`, `ntfy`, and `gotify`.
+- **Maintenance windows**: optional `maintenance[]` with RFC3339 or `HH:MM` UTC ranges, days, and `*`/monitor id/`group:Name` targets; matching monitors skip checks during the window.
+- **Live updates and status**: `/api/events` is a Server-Sent Events snapshot stream (auto-reconnect), with `/api/v1/health`, `/api/v1/status`, `/metrics`, `/api/v1/badges/<id>/status.svg`, and `/api/v1/feed.rss`. Status, metrics, badges, and RSS require the dashboard login unless `public_status: true`; health is always public.
+- **WebSocket checks**: `ws`/`wss` monitor types use curl's WebSocket upgrade handshake.
 - **Project board**: one pod per monitor/traffic host with uptime, latency, history bars, hits, visitors, humans, bots, AI bots, errors, and red flags. The Security tab keeps the case workflow and resolve controls.
 
 ## Project layout
@@ -68,7 +72,8 @@ Blood is early pre-alpha. Periods v1 keeps the risky parts out: no privileged ac
 ├── periods.blood       # monitors, incidents, traffic analytics, config editor helpers
 ├── periods_web.blood   # Periods API routes and trap responses
 ├── periods_ui.blood    # brutalist Periods dashboard and login HTML
-├── periods.json        # example merged config
+├── periods.json        # example merged config (JSON)
+├── periods.example.yaml # example YAML config
 ├── samples/auth.log    # sample SSH log for safe simulation
 ├── samples/caddy-access.log # sample Caddy JSON access log for analytics
 └── var/                # local state/alerts (created at runtime, gitignored)
@@ -283,6 +288,6 @@ Static example units are also in `deploy/senthil.service` and `deploy/senthil-ho
 
 ## Periods merge status
 
-Ported from Supper: project board, multi-protocol checks (http/tcp/tls/dns), conditions, incidents with open/resolve, per-monitor intervals, alert dispatch through the existing channels, traffic analytics with bot/AI classification, web traps, and a live local dashboard with config save/validate/rollback and token auth.
+Ported from Supper: project board, multi-protocol checks (http/tcp/tls/dns/ws/wss), conditions, incidents with open/resolve, per-monitor intervals, maintenance windows, alert dispatch including discord/slack/telegram/email, traffic analytics with bot/AI classification, web traps, YAML and JSON config, config validate/save/rollback, SSE updates, health/status/metrics/badges/RSS endpoints, and token/password login.
 
-Still different from Supper: config is JSON rather than YAML, probes use curl/openssl wrappers instead of native TLS, WebSocket probes and email providers are not separate types yet (use exec/webhook), and SSE/status badges/RSS/maintenance windows are not ported yet. The old Senthil commands and state formats remain compatible.
+Still different: config is JSON/YAML in Periods' schema rather than Supper's exact YAML schema, probes use curl/openssl wrappers instead of native TLS, email sends through curl SMTP, and the UI is a new Blood-red board rather than Supper's React app. The old Senthil commands and state formats remain compatible.

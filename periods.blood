@@ -35,6 +35,17 @@ pub struct TrapCfg {
 }
 
 @derive(std.Json)
+pub struct MaintenanceCfg {
+    id: str = "",
+    name: str = "",
+    description: str = "",
+    start: str = "",
+    end: str = "",
+    days: Vec<str> = [],
+    targets: Vec<str> = [],
+}
+
+@derive(std.Json)
 pub struct CheckOutcome {
     ok: bool,
     degraded: bool,
@@ -175,6 +186,7 @@ pub struct PeriodsView {
     traffic: Vec<TrafficView> = [],
     flags: Vec<TrafficFlag> = [],
     cases: Vec<Case> = [],
+    maintenance: Vec<MaintenanceCfg> = [],
     config_path: str = "",
 }
 
@@ -214,6 +226,53 @@ pub fn cfg_analytics(cfg: Config) -> AnalyticsCfg {
 
 pub fn cfg_traps(cfg: Config) -> TrapCfg {
     (cfg.traps ?? TrapCfg { enabled: false, paths: [], banner: "Periods trap" }).clone()
+}
+
+pub fn cfg_maintenance(cfg: Config) -> Vec<MaintenanceCfg> {
+    (cfg.maintenance ?? []).clone()
+}
+
+pub fn maintenance_match(m: MaintenanceCfg, mon: MonitorCfg, now_t: str, hhmm: str, wd: str) -> bool {
+    if m.days.len() > 0 {
+        let ok_day = false
+        let di: u64 = 0
+        while di < m.days.len() {
+            if ascii_lower(m.days.get_cloned(di) ?? "").starts_with(wd.clone()) { ok_day = true }
+            di = di + 1
+        }
+        if !ok_day { return false }
+    }
+    let target_ok = if m.targets.len() == 0 { true } else {
+        let found = false
+        let ti: u64 = 0
+        while ti < m.targets.len() {
+            let t = m.targets.get_cloned(ti) ?? ""
+            if t == "*" || t == mon.id || t == "group:${mon.group}" || t == mon.group { found = true }
+            ti = ti + 1
+        }
+        found
+    }
+    if !target_ok { return false }
+    let start = m.start.trim()
+    let end = m.end.trim()
+    if start.is_empty() || end.is_empty() { return true }
+    if start.contains("T") || start.contains("-") {
+        return now_t >= start && now_t <= end
+    }
+    if start <= end {
+        return hhmm >= start && hhmm <= end
+    }
+    return hhmm >= start || hhmm <= end
+}
+
+pub fn maintenance_active(cfg: Config, mon: MonitorCfg, now_t: str, hhmm: str, wd: str) -> bool {
+    let list = cfg_maintenance(cfg)
+    let i: u64 = 0
+    while i < list.len() {
+        if maintenance_match(list.get_cloned(i) ?? MaintenanceCfg {}, mon.clone(), now_t.clone(), hhmm.clone(), wd.clone()) { return true }
+        i = i + 1
+    }
+    false
 }
 
 pub fn safe_id(s: str) -> str {
@@ -416,11 +475,26 @@ pub fn probe_tls(m: MonitorCfg, timeout_s: u64) -> CheckOutcome needs { std.sys.
     CheckOutcome { ok: final_ok, degraded: false, latency_ms: elapsed, status_code: if ok { 200 } else { 0 }, message: if ok { "certificate days_left=${days}".clone() } else { "tls check failed".clone() }, cert_days_left: days }
 }
 
+pub fn probe_ws(m: MonitorCfg, timeout_s: u64) -> CheckOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let cmd = "curl -sS -i --max-time ${timeout_s} --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' ${shell_quote(m.url.clone())} 2>/dev/null | head -1"
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, cmd)
+    let out = try { std.sys.Process.run(c)?; "" } catch { _ => "" }
+    let raw = try { let c2 = std.sys.command("sh"); std.sys.arg(mut c2, "-c"); std.sys.arg(mut c2, "curl -sS -i --max-time ${timeout_s} --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' ${shell_quote(m.url.clone())} 2>/dev/null | head -1"); let o = std.sys.Process.run(c2)?; o.stdout } catch { _ => "" }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    let ok = raw.contains("101")
+    let degraded = ok && m.degraded_threshold_ms > 0 && elapsed >= m.degraded_threshold_ms
+    CheckOutcome { ok: ok, degraded: degraded, latency_ms: elapsed, status_code: if ok { 101 } else { 0 }, message: if ok { "websocket upgrade ok".clone() } else { "websocket upgrade failed".clone() }, cert_days_left: 0 }
+}
+
 pub fn run_monitor_probe(m: MonitorCfg, state_dir: str) -> CheckOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let t = m.type.clone()
     if t == "tcp" { return probe_tcp(m.clone(), if m.timeout == 0 { 10 } else { m.timeout }) }
     if t == "dns" { return probe_dns(m.clone(), if m.timeout == 0 { 10 } else { m.timeout }) }
     if t == "tls" { return probe_tls(m.clone(), if m.timeout == 0 { 10 } else { m.timeout }) }
+    if t == "ws" || t == "wss" { return probe_ws(m.clone(), if m.timeout == 0 { 10 } else { m.timeout }) }
     probe_http(m, state_dir)
 }
 
@@ -594,10 +668,14 @@ pub fn period_run_monitors(mut pst: PeriodsState, cfg: Config) needs { std.sys.F
     let list = cfg_monitors(cfg.clone())
     let now_sec = now_seconds()
     let now_t = now_wall_text()
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    let hhmm = std.time.format_civil(dt, "%H:%M")
+    let wd = ascii_lower(std.time.format_civil(dt, "%a"))
     let i: u64 = 0
     while i < list.len() {
         let m = list.get_cloned(i) ?? MonitorCfg {}
-        if !m.paused {
+        if !m.paused && !maintenance_active(cfg.clone(), m.clone(), now_t.clone(), hhmm.clone(), wd.clone()) {
             let due = if m.interval == 0 { 60 } else { m.interval }
             let last = if find_monitor_status(pst.clone(), m.id.clone()) is .Some(idx) { let x = pst.monitors.get_cloned(idx) ?? MonitorStatus {}; x.last_checked_epoch } else { 0 }
             if now_sec >= last + due {
@@ -845,7 +923,7 @@ pub fn periods_build_view(cfg_path: str) -> PeriodsView needs { std.sys.Fs, std.
         })
         i = i + 1
     }
-    PeriodsView { host: cfg.host.clone(), time: now_wall_text(), monitors: pst.monitors.clone(), incidents: pst.incidents.clone(), traffic: views, flags: pst.traffic.flags.clone(), cases: sec.cases.clone(), config_path: cfg_path.clone() }
+    PeriodsView { host: cfg.host.clone(), time: now_wall_text(), monitors: pst.monitors.clone(), incidents: pst.incidents.clone(), traffic: views, flags: pst.traffic.flags.clone(), cases: sec.cases.clone(), maintenance: cfg_maintenance(cfg.clone()), config_path: cfg_path.clone() }
 }
 
 pub fn find_monitor_for_host(list: Vec<MonitorCfg>, host: str) -> Option<MonitorCfg> {
@@ -898,7 +976,8 @@ pub fn periods_config_raw(cfg_path: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn periods_config_save(cfg_path: str, raw: str) -> bool needs { std.sys.Fs } {
-    let ok = try { let _c = std.json.decode<Config>(raw.clone())?; true } catch { _ => false }
+    let json_text = config_text_to_json(cfg_path.clone(), raw.clone())
+    let ok = try { let _c = std.json.decode<Config>(json_text)?; true } catch { _ => false }
     if !ok { return false }
     let old = periods_config_raw(cfg_path.clone())
     if !old.is_empty() { let _ = try { write_text_file("${cfg_path}.bak".clone(), old)? } catch { _ => () } }
@@ -909,7 +988,8 @@ pub fn periods_config_rollback(cfg_path: str) -> bool needs { std.sys.Fs } {
     let bak = "${cfg_path}.bak".clone()
     if !(try { std.sys.Fs.exists(bak.clone())? } catch { _ => false }) { return false }
     let raw = try { std.sys.Fs.read_text(bak.clone())? } catch { _ => return false }
-    let ok = try { let _c = std.json.decode<Config>(raw.clone())?; true } catch { _ => false }
+    let json_text = config_text_to_json(cfg_path.clone(), raw.clone())
+    let ok = try { let _c = std.json.decode<Config>(json_text)?; true } catch { _ => false }
     if !ok { return false }
     try { write_text_file(cfg_path, raw)?; true } catch { _ => false }
 }
@@ -961,4 +1041,137 @@ pub fn cmd_periods_incidents(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
     if v.incidents.len() == 0 { let _ = try { std.sys.Stdio.write_out("no incidents\n")? } catch { _ => () } }
     0
+}
+
+pub fn yaml_scalar_json(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    if doc.is_null(id) { return "null".clone() }
+    if doc.as_bool(id) is .Some(b) { return if b { "true".clone() } else { "false".clone() } }
+    if doc.as_u64(id) is .Some(u) { return std.text.show(u) }
+    if doc.as_i64(id) is .Some(i) { return std.text.show(i) }
+    let s = doc.as_str(id) ?? ""
+    std.json.encode(s)
+}
+
+pub fn yaml_node_json(doc: yaml.Doc, id0: yaml.NodeId) -> str {
+    let id = doc.resolve(id0) ?? id0
+    let kind = doc.kind(id)
+    if kind is .Scalar { return yaml_scalar_json(doc, id) }
+    if kind is .Seq {
+        let out = "["
+        let n = doc.child_count(id)
+        let i: u64 = 0
+        while i < n {
+            if i > 0 { out.push(",") }
+            if doc.at(id, i) is .Some(cid) { out.push(yaml_node_json(doc, cid)) } else { out.push("null") }
+            i = i + 1
+        }
+        out.push("]")
+        return out
+    }
+    if kind is .Map {
+        let out = "{"
+        let n = doc.pair_count(id)
+        let i: u64 = 0
+        while i < n {
+            if i > 0 { out.push(",") }
+            let k = if doc.at(id, i * 2) is .Some(kid) { doc.as_str(kid) ?? "" } else { "" }
+            out.push(std.json.encode(k))
+            out.push(":")
+            if doc.at(id, i * 2 + 1) is .Some(vid) { out.push(yaml_node_json(doc, vid)) } else { out.push("null") }
+            i = i + 1
+        }
+        out.push("}")
+        return out
+    }
+    "null".clone()
+}
+
+pub fn config_text_to_json(cfg_path: str, raw: str) -> str {
+    if cfg_path.ends_with(".yaml") || cfg_path.ends_with(".yml") {
+        let doc = try { yaml.Doc.parse(raw)? } catch { _ => return "".clone() }
+        let root = doc.root_id() ?? { return "".clone() }
+        return yaml_node_json(doc, root)
+    }
+    raw.clone()
+}
+
+test "yaml config converts to json shape" {
+    let doc = try { yaml.Doc.parse("name: periods\npoll_seconds: 5\npublic_status: true\nmonitors:\n  - id: one\n    interval: 30\n".clone())? } catch { _ => { assert false; return } }
+    let root = doc.root_id() ?? { assert false; return }
+    let j = yaml_node_json(doc, root)
+    assert j.contains("\"name\":\"periods\"")
+    assert j.contains("\"poll_seconds\":5")
+    assert j.contains("\"public_status\":true")
+    assert j.contains("\"interval\":30")
+}
+
+pub fn dispatch_discord(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    if ch.url.is_empty() { return }
+    let msg = render_alert_text(a.clone())
+    let body = "{\"content\":${std.json.encode(msg)}}"
+    let full = "printf %s ${shell_quote(body)} | curl -sS -m 10 -X POST ${shell_quote(ch.url.clone())} -H 'Content-Type: application/json' --data-binary @-"
+    let env = Vec.new<str>()
+    run_shell(full, env)?
+}
+
+pub fn dispatch_slack(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    if ch.url.is_empty() { return }
+    let msg = render_alert_text(a.clone())
+    let body = "{\"text\":${std.json.encode(msg)}}"
+    let full = "printf %s ${shell_quote(body)} | curl -sS -m 10 -X POST ${shell_quote(ch.url.clone())} -H 'Content-Type: application/json' --data-binary @-"
+    let env = Vec.new<str>()
+    run_shell(full, env)?
+}
+
+pub fn dispatch_telegram(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let token = resolve_env_value(ch.token.clone())
+    let chat = resolve_env_value(ch.topic.clone())
+    if token.is_empty() || chat.is_empty() { return }
+    let base = if ch.url.is_empty() { "https://api.telegram.org" } else { ch.url.clone() }
+    let msg = render_alert_text(a.clone())
+    let url = "${base}/bot${token}/sendMessage"
+    let full = "curl -sS -m 15 -X POST ${shell_quote(url)} --data-urlencode ${shell_quote("chat_id=${chat}")} --data-urlencode ${shell_quote("text=${msg}")}"
+    let env = Vec.new<str>()
+    run_shell(full, env)?
+}
+
+pub fn dispatch_email(a: Alert, ch: ChannelCfg) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let server = resolve_env_value(ch.url.clone())
+    if server.is_empty() { return }
+    let from = resolve_env_value(ch.from_addr.clone())
+    let from_s = if from.is_empty() { "periods@localhost".clone() } else { from }
+    let username = resolve_env_value(ch.username.clone())
+    let password = resolve_env_value(ch.token.clone())
+    let rcpts = Vec.new<str>()
+    let i: u64 = 0
+    while i < ch.to_addrs.len() {
+        let t = resolve_env_value(ch.to_addrs.get_cloned(i) ?? "")
+        if !t.is_empty() { rcpts.push(t) }
+        i = i + 1
+    }
+    if rcpts.len() == 0 {
+        let t = resolve_env_value(ch.topic.clone())
+        if !t.is_empty() { rcpts.push(t) }
+    }
+    if rcpts.len() == 0 { return }
+    let first_to = rcpts.get_cloned(0) ?? ""
+    let flags = ""
+    let j: u64 = 0
+    while j < rcpts.len() {
+        flags.push(" --mail-rcpt ${shell_quote(rcpts.get_cloned(j) ?? "")}")
+        j = j + 1
+    }
+    let auth = if username.is_empty() { "" } else { " -u ${shell_quote("${username}:${password}")}" }
+    let body = render_alert_text(a.clone())
+    let mail = "From: ${from_s}\r\nTo: ${first_to}\r\nSubject: ${a.title}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}\n"
+    let full = "printf %s ${shell_quote(mail)} | curl -sS -m 20 --url ${shell_quote(server)} --mail-from ${shell_quote(from_s)}${flags}${auth} --upload-file -"
+    let env = Vec.new<str>()
+    run_shell(full, env)?
+}
+
+test "maintenance windows match targets and times" {
+    let m = MonitorCfg { id: "notes".clone(), name: "Notes".clone(), group: "projects".clone(), type: "http".clone(), url: "https://notes.example/".clone(), method: "GET".clone(), interval: 60, timeout: 10, conditions: [], tags: [], paused: false, degraded_threshold_ms: 0 }
+    let w = MaintenanceCfg { id: "mw".clone(), name: "night".clone(), description: "".clone(), start: "22:00".clone(), end: "02:00".clone(), days: [], targets: ["group:projects".clone()] }
+    assert maintenance_match(w.clone(), m.clone(), "2026-01-01T23:00:00Z", "23:00", "thu")
+    assert !maintenance_match(w, m, "2026-01-01T12:00:00Z", "12:00", "thu")
 }

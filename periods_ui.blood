@@ -429,17 +429,18 @@ async function rollbackConfig() {
   try { await api('/api/config/rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); byId('err').textContent = 'Previous config restored.'; await loadConfig(); } catch (e) { byId('err').textContent = 'No valid backup to restore.'; }
 }
 function renderAll() { renderSummary(); renderProjects(); renderIncidents(); renderCases(); renderCaseDetail(); renderTraffic(); }
+function applyData(d) {
+  S.data = d;
+  byId('host').textContent = d.host || 'unknown host';
+  byId('updated').textContent = 'checked ' + fmtTime(d.time) + (((d.maintenance || []).length) ? ' · maintenance windows ' + d.maintenance.length : '');
+  byId('foot-host').textContent = (d.config_path ? 'config ' + d.config_path : 'local dashboard');
+  byId('logout').style.display = d.auth ? '' : 'none';
+  if (!S.selected) { const first = visibleCases()[0] || ((d.cases || [])[0]); if (first) S.selected = first.id; }
+  renderAll();
+}
 async function load() {
   byId('err').textContent = '';
-  try {
-    const r = await api('/api/periods'); const d = await r.json(); S.data = d;
-    byId('host').textContent = d.host || 'unknown host';
-    byId('updated').textContent = 'checked ' + fmtTime(d.time);
-    byId('foot-host').textContent = (d.config_path ? 'config ' + d.config_path : 'local dashboard');
-    byId('logout').style.display = d.auth ? '' : 'none';
-    if (!S.selected) { const first = visibleCases()[0] || ((d.cases || [])[0]); if (first) S.selected = first.id; }
-    renderAll();
-  } catch (e) { byId('updated').textContent = 'connection lost, retrying'; }
+  try { const r = await api('/api/periods'); const d = await r.json(); applyData(d); } catch (e) { byId('updated').textContent = 'connection lost, retrying'; }
 }
 byId('refresh').addEventListener('click', load);
 byId('logout').addEventListener('click', () => { location.href = '/logout'; });
@@ -449,7 +450,12 @@ byId('resolve-all').addEventListener('click', resolveAll);
 byId('cfg-reload').addEventListener('click', loadConfig);
 byId('cfg-save').addEventListener('click', saveConfig);
 byId('cfg-rollback').addEventListener('click', rollbackConfig);
-setInterval(load, 5000);
+try {
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', ev => { try { const d = JSON.parse(ev.data); d.auth = S.data ? S.data.auth : d.auth; applyData(d); } catch (e) {} });
+  es.onerror = () => {};
+} catch (e) {}
+setInterval(load, 15000);
 load();
 </script>
 </body>
