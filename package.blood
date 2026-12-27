@@ -1,6 +1,6 @@
 Package {
-    name: "senthil"
+    name: "periods"
     version: "0.1.0"
-    entry: "senthil.main"
+    entry: "periods.main"
     ffi: Ffi {}
 }

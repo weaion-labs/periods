@@ -1,0 +1,271 @@
+namespace periods
+
+pub fn periods_authorized(req: WebReq, auth_required: bool, token: str) -> bool {
+    if !auth_required { return true }
+    let c = cookie_value(req.cookie.clone(), "periods_token")
+    let c2 = cookie_value(req.cookie.clone(), "senthil_token")
+    if c == token || c2 == token { return true }
+    let bearer = "Bearer "
+    if req.auth.starts_with(bearer.clone()) {
+        let got = req.auth[bearer.len()..req.auth.len()].clone()
+        if got == token { return true }
+    }
+    false
+}
+
+pub fn periods_view_json(cfg_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v = periods_build_view(cfg_path)
+    std.json.encode(v)
+}
+
+pub fn periods_view_json_auth(cfg_path: str, auth_required: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v = periods_build_view(cfg_path)
+    std.json.encode(v)
+}
+
+pub fn trap_decoy_for(path: str, banner: str) -> (str, str) {
+    let p = ascii_lower(path)
+    if p == "/.env".clone() || p.starts_with("/.env.") {
+        return ("text/plain; charset=utf-8".clone(), "# ${banner}\nAPP_NAME=periods-decoy\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_KEY=base64:ZHVtbXktZGVjb3kta2V5LW5vdC1yZWFs\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=decoy\nDB_USERNAME=decoy\nDB_PASSWORD=not-a-real-password\nMAIL_HOST=smtp.example.invalid\n".clone())
+    }
+    if p.starts_with("/.git") {
+        return ("text/plain; charset=utf-8".clone(), "# ${banner}\n[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = git@example.invalid:decoy/repo.git\n".clone())
+    }
+    if p.starts_with("/wp-login") || p.starts_with("/wp-admin") {
+        return ("text/html; charset=utf-8".clone(), "<!doctype html><title>Log In</title><h1>WordPress decoy</h1><form><input name='log'><input name='pwd' type='password'><button>Log In</button></form><!-- ${banner} -->".clone())
+    }
+    return ("text/html; charset=utf-8".clone(), "<!doctype html><title>Admin</title><h1>Sign in</h1><form><input name='user'><input name='password' type='password'><button>Continue</button></form><!-- ${banner} -->".clone())
+}
+
+pub fn periods_web_client(fd: std.os.Fd, cfg_path: str, auth_required: bool, token: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let req_opt = read_web_request(fd)
+    if req_opt is .None {
+        send_http(fd, http_response(400, "text/plain", "bad request", ""))
+        return
+    }
+    let req = req_opt ?? default_web_req()
+    let method = req.method.clone()
+    let path = req.path.clone()
+
+    if method == "GET" && path == "/" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(302, "text/plain", "", "Location: /login\r\n"))
+            return
+        }
+        send_http(fd, http_response(200, "text/html; charset=utf-8", periods_dashboard_html(), ""))
+        return
+    }
+    if method == "GET" && path == "/login" {
+        if !auth_required {
+            send_http(fd, http_response(302, "text/plain", "", "Location: /\r\n"))
+            return
+        }
+        send_http(fd, http_response(200, "text/html; charset=utf-8", periods_login_html(), ""))
+        return
+    }
+    if method == "GET" && path == "/logout" {
+        send_http(fd, http_response(302, "text/plain", "", "Location: /login\r\nSet-Cookie: periods_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\nSet-Cookie: senthil_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict\r\n"))
+        return
+    }
+    if method == "POST" && path == "/api/login" {
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let act = try { std.json.decode<LoginAction>(req.body.clone())? } catch { _ => LoginAction { token: "".clone() } }
+        if !auth_required {
+            send_http(fd, http_response(200, "application/json", "{\"ok\":true}", ""))
+            return
+        }
+        if act.token == token {
+            send_http(fd, http_response(200, "application/json", "{\"ok\":true}", "Set-Cookie: periods_token=${token}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+        } else {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"invalid token\"}", ""))
+        }
+        return
+    }
+    if method == "GET" && path == "/api/periods" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", periods_view_json_auth(cfg_path, auth_required), ""))
+        return
+    }
+    if method == "GET" && path == "/api/state" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", periods_view_json_auth(cfg_path, auth_required), ""))
+        return
+    }
+    if method == "POST" && path == "/api/resolve" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let act = try { std.json.decode<WebAction>(req.body.clone())? } catch { _ => WebAction { id: "".clone(), status: "".clone() } }
+        if act.id.is_empty() || (act.status != "resolved" && act.status != "open") {
+            send_http(fd, http_response(400, "application/json", "{\"error\":\"bad action\"}", ""))
+            return
+        }
+        let ok = web_update_case_status(cfg_path.clone(), act.id.clone(), act.status.clone())
+        if !ok {
+            send_http(fd, http_response(404, "application/json", "{\"error\":\"case not found\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", periods_view_json_auth(cfg_path, auth_required), ""))
+        return
+    }
+    if method == "POST" && path == "/api/resolve-all" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let ok = web_resolve_all(cfg_path.clone())
+        if !ok {
+            send_http(fd, http_response(500, "application/json", "{\"error\":\"failed\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", periods_view_json_auth(cfg_path, auth_required), ""))
+        return
+    }
+    if method == "POST" && path == "/api/incidents/resolve" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let act = try { std.json.decode<WebAction>(req.body.clone())? } catch { _ => WebAction { id: "".clone(), status: "".clone() } }
+        if act.id.is_empty() || (act.status != "resolved" && act.status != "open") {
+            send_http(fd, http_response(400, "application/json", "{\"error\":\"bad action\"}", ""))
+            return
+        }
+        let ok = periods_update_incident(cfg_path.clone(), act.id.clone(), act.status.clone())
+        if !ok {
+            send_http(fd, http_response(404, "application/json", "{\"error\":\"incident not found\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", periods_view_json_auth(cfg_path, auth_required), ""))
+        return
+    }
+    if method == "GET" && path == "/api/config/raw" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", std.json.encode(periods_config_raw(cfg_path)), ""))
+        return
+    }
+    if method == "POST" && path == "/api/config/save" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        if !ascii_lower(req.content_type.clone()).starts_with("application/json") {
+            send_http(fd, http_response(415, "application/json", "{\"error\":\"json required\"}", ""))
+            return
+        }
+        let ok = periods_config_save(cfg_path.clone(), req.body.clone())
+        if !ok {
+            send_http(fd, http_response(400, "application/json", "{\"ok\":false,\"error\":\"invalid config\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", "{\"ok\":true}", ""))
+        return
+    }
+    if method == "POST" && path == "/api/config/rollback" {
+        if !periods_authorized(req.clone(), auth_required, token.clone()) {
+            send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
+            return
+        }
+        if !origin_ok(req.clone()) {
+            send_http(fd, http_response(403, "application/json", "{\"error\":\"bad origin\"}", ""))
+            return
+        }
+        let ok = periods_config_rollback(cfg_path.clone())
+        if !ok {
+            send_http(fd, http_response(400, "application/json", "{\"ok\":false,\"error\":\"no valid backup\"}", ""))
+            return
+        }
+        send_http(fd, http_response(200, "application/json", "{\"ok\":true}", ""))
+        return
+    }
+    // Decoy trap paths (only configured ones). Hits are detected from access logs.
+    let cfg0 = try { load_config(cfg_path.clone())? } catch { _ => default_config() }
+    let traps = cfg_traps(cfg0.clone())
+    if is_trap_path(traps.clone(), path.clone()) {
+        let dec = trap_decoy_for(path.clone(), traps.banner.clone())
+        send_http(fd, http_response(200, dec.0.clone(), dec.1.clone(), ""))
+        return
+    }
+    send_http(fd, http_response(404, "application/json", "{\"error\":\"not found\"}", ""))
+}
+
+pub fn cmd_periods_web(cfg_path: str, bind: str, auth_mode: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    let _ = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("periods: bad config: ${cfg_path}"); return 1 } }
+    let bind_s = if bind.is_empty() { "127.0.0.1:8787".clone() } else { bind.clone() }
+    let hp = split_bind(bind_s.clone())
+    let host = hp.0.clone()
+    let port = hp.1
+    if host.is_empty() || port == 0 {
+        std.sys.Stdio.eprintln("periods: bad --bind (use host:port, IPv4): ${bind_s}")
+        return 1
+    }
+    let auth_required = auth_mode == "token" || auth_mode == "password"
+    if !auth_required && !is_loopback_host(host.clone()) {
+        std.sys.Stdio.eprintln("periods: refusing non-loopback bind without --auth token")
+        return 1
+    }
+    let token0 = std.sys.Env.var("PERIODS_WEB_TOKEN") ?? (std.sys.Env.var("SENTHIL_WEB_TOKEN") ?? "")
+    let token = token0.trim()
+    if auth_required && !token_chars_ok(token.clone()) {
+        std.sys.Stdio.eprintln("periods: PERIODS_WEB_TOKEN must be non-empty (letters, digits, - _ . ~)")
+        return 1
+    }
+    let addr = if host == "localhost" { std.sys.SocketAddr.localhost(port) } else if host == "0.0.0.0" { std.sys.SocketAddr.unspecified(port) } else {
+        try { std.sys.SocketAddr.parse_ip(host.clone(), port)? } catch { _ => return 1 }
+    }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { _ => { std.sys.Stdio.eprintln("periods: failed to bind ${host}:${port}"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let auth_note = if auth_required { "token".clone() } else { "none (loopback)".clone() }
+    let _ = try { std.sys.Stdio.write_out("periods web: http://${host}:${port} auth=${auth_note}\n")? } catch { _ => () }
+    loop {
+        let client = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        periods_web_client(client, cfg_path.clone(), auth_required, token.clone())
+        std.sys.Net.close_quiet(move client)
+    }
+    0
+}

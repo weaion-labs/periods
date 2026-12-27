@@ -1,0 +1,6 @@
+{"request":{"remote_ip":"198.51.100.10","client_ip":"198.51.100.10","host":"notes.example.com","uri":"/","method":"GET","headers":{"User-Agent":["Mozilla/5.0 (X11; Linux x86_64) Chrome/120"]}},"status":200,"size":5120,"duration":0.01}
+{"request":{"remote_ip":"203.0.113.50","host":"notes.example.com","uri":"/api/notes?token=secret","method":"GET","headers":{"User-Agent":["Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)"]}},"status":200,"size":900,"duration":0.08}
+{"request":{"remote_ip":"192.0.2.77","host":"notes.example.com","uri":"/.env","method":"GET","headers":{"User-Agent":["python-requests/2.31"]}},"status":200,"size":180,"duration":0.002}
+{"request":{"remote_ip":"192.0.2.78","host":"notes.example.com","uri":"/.git/config","method":"GET","headers":{"User-Agent":["curl/8.5.0"]}},"status":404,"size":10,"duration":0.002}
+{"request":{"remote_ip":"203.0.113.51","host":"shop.example.com","uri":"/search?q=1%20union%20select%20password","method":"GET","headers":{"User-Agent":["Mozilla/5.0 (compatible; ClaudeBot/1.0)"]}},"status":500,"size":40,"duration":0.9}
+{"request":{"remote_ip":"198.51.100.11","host":"example.com","uri":"/","method":"GET","headers":{"User-Agent":["Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/605.1"]}},"status":200,"size":2048,"duration":0.02}

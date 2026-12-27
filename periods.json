@@ -1,0 +1,106 @@
+{
+  "name": "periods",
+  "host": "demo-server",
+  "poll_seconds": 5,
+  "state_dir": "./var",
+  "sources": [],
+  "alerts": {
+    "dedup_window_seconds": 300,
+    "channels": [
+      {
+        "name": "console",
+        "kind": "stdout",
+        "min_severity": "high",
+        "path": "",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 0,
+        "url": "",
+        "topic": "",
+        "token": "",
+        "transport": "exec",
+        "title_prefix": ""
+      },
+      {
+        "name": "local-file",
+        "kind": "file",
+        "min_severity": "info",
+        "path": "./var/alerts.jsonl",
+        "command": "",
+        "pass_payload_stdin": false,
+        "rate_limit_per_hour": 0,
+        "url": "",
+        "topic": "",
+        "token": "",
+        "transport": "exec",
+        "title_prefix": ""
+      }
+    ]
+  },
+  "ai": {
+    "enabled": false,
+    "mode": "command",
+    "command": "",
+    "prompt_file": "",
+    "http_url": "",
+    "model": ""
+  },
+  "honeyports": [],
+  "policy": {
+    "allow_ips": [
+      "127.0.0.1",
+      "::1"
+    ],
+    "suppress_ips": [],
+    "suppress_rules": []
+  },
+  "monitors": [
+    {
+      "id": "demo-web",
+      "name": "Notes",
+      "group": "projects",
+      "description": "local demo target",
+      "type": "http",
+      "url": "http://127.0.0.1:18080/",
+      "method": "GET",
+      "interval": 15,
+      "timeout": 3,
+      "conditions": [
+        "[STATUS] == 200",
+        "[RESPONSE_TIME] < 2000"
+      ],
+      "tags": [],
+      "paused": false,
+      "degraded_threshold_ms": 500
+    },
+    {
+      "id": "demo-tcp",
+      "name": "Notes TCP",
+      "group": "projects",
+      "type": "tcp",
+      "url": "tcp://127.0.0.1:18080",
+      "interval": 15,
+      "timeout": 3,
+      "conditions": [],
+      "tags": [],
+      "paused": false,
+      "degraded_threshold_ms": 0
+    }
+  ],
+  "analytics": {
+    "enabled": true,
+    "log_path": "./samples/caddy-access.log",
+    "format": "caddy_json"
+  },
+  "traps": {
+    "enabled": true,
+    "paths": [
+      "/.env",
+      "/.git/config",
+      "/wp-login.php",
+      "/admin",
+      "/phpmyadmin"
+    ],
+    "banner": "Periods trap"
+  }
+}

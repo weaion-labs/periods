@@ -1,4 +1,4 @@
-namespace senthil
+namespace periods
 
 // Senthil v1: observe-only local security sentinel.
 // Reads logs/command output, scores events, tracks cases, sends alerts.
@@ -151,6 +151,9 @@ pub struct Config {
     ai: AiCfg,
     honeyports: Vec<HoneyCfg>,
     policy: PolicyCfg,
+    monitors: Option<Vec<MonitorCfg>> = .None,
+    analytics: Option<AnalyticsCfg> = .None,
+    traps: Option<TrapCfg> = .None,
 }
 
 @derive(std.Json)
@@ -478,6 +481,17 @@ pub fn parse_canary_line(line: str, host: str, source: str) -> Option<Event> {
     .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: kind.clone(), severity: "critical".clone(), src_ip: "", user: "", message: "canary name=${name} path=${path} reason=${reason}".clone() })
 }
 
+pub fn parse_webtrap_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    let parts = split_ws(line)
+    let ip = kv_token(parts.clone(), "ip=")
+    let path = kv_token(parts.clone(), "path=")
+    let ua = kv_token(parts.clone(), "ua=")
+    let reason = kv_token(parts.clone(), "reason=")
+    let kind = if reason == "exposed" { "web_exposed" } else { "webtrap_hit" }
+    .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: kind.clone(), severity: if kind == "web_exposed" { "critical".clone() } else { "medium".clone() }, src_ip: ip, user: "", message: "webtrap path=${path} ua=${ua} reason=${reason}".clone() })
+}
+
 pub fn parse_line(parser: str, line: str, host: str, source: str) -> Option<Event> {
     let t = line.trim()
     if t.is_empty() { return .None }
@@ -485,6 +499,7 @@ pub fn parse_line(parser: str, line: str, host: str, source: str) -> Option<Even
     if parser == "jsonl" { return parse_jsonl_line(t, host, source) }
     if parser == "honeyport" { return parse_honeyport_line(t, host, source) }
     if parser == "canary" { return parse_canary_line(t, host, source) }
+    if parser == "webtrap" { return parse_webtrap_line(t, host, source) }
     parse_raw_line(t, host, source)
 }
 
@@ -618,6 +633,22 @@ pub fn findings_for_event(ev: Event, mut state: State, now_sec: u64, window_seco
         })
         return out
     }
+    if ev.kind == "webtrap_hit" || ev.kind == "web_exposed" {
+        let rid = if ev.kind == "web_exposed" { "WEB_SENSITIVE_EXPOSED" } else { "WEB_TRAP_HIT" }
+        let sev = if ev.kind == "web_exposed" { "critical" } else { "medium" }
+        let score: u64 = if ev.kind == "web_exposed" { 95 } else { 55 }
+        let ttl = if ev.kind == "web_exposed" { "Sensitive web path returned data" } else { "Web trap hit" }
+        out.push(Finding {
+            rule_id: rid.clone(),
+            severity: sev.clone(),
+            score: score,
+            title: ttl.clone(),
+            evidence: ev.message.clone(),
+            src_ip: ev.src_ip.clone(),
+            user: "".clone(),
+        })
+        return out
+    }
     if ev.kind == "privileged_activity" {
         out.push(Finding {
             rule_id: "PRIVILEGED_ACTIVITY".clone(),
@@ -661,6 +692,18 @@ pub fn recommendations_for(rule_id: str) -> Vec<str> {
         out.push("Review auth logs and confirm source IP ownership.".clone())
         out.push("Check fail2ban/firewall status and existing blocks.".clone())
         out.push("Verify no successful login followed this burst.".clone())
+        return out
+    }
+    if rule_id == "WEB_TRAP_HIT" {
+        out.push("A bot touched a decoy path. Treat the source as hostile.".clone())
+        out.push("Review the path, user agent, and request volume on the dashboard.".clone())
+        out.push("No app changes are needed for a decoy hit.".clone())
+        return out
+    }
+    if rule_id == "WEB_SENSITIVE_EXPOSED" {
+        out.push("A sensitive path returned a success response. Check the app now.".clone())
+        out.push("Confirm whether a real file or secret was exposed.".clone())
+        out.push("Rotate any exposed credentials after confirming.".clone())
         return out
     }
     if rule_id == "SSH_NEW_LOGIN_IP" {
@@ -1408,11 +1451,14 @@ pub fn default_config() -> Config {
         ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone(), http_url: "".clone(), model: "".clone() },
         honeyports: [],
         policy: PolicyCfg { allow_ips: [], suppress_ips: [], suppress_rules: [] },
+        monitors: .None,
+        analytics: .None,
+        traps: .None,
     }
 }
 
 pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("senthil v1 (observe-only)\n")?
+    std.sys.Stdio.write_out("periods (observe-only)\n")?
     std.sys.Stdio.write_out("Usage:\n")?
     std.sys.Stdio.write_out("  senthil check --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil simulate --config <file.json> --input <logfile> [--parser sshd|jsonl|raw]\n")?
@@ -1428,6 +1474,8 @@ pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  senthil prune --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil purge-resolved --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil storage --config <file.json>\n")?
+    std.sys.Stdio.write_out("  periods monitors --config <file.json>\n")?
+    std.sys.Stdio.write_out("  periods incidents --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil export --config <file.json>\n")?
     std.sys.Stdio.write_out("  senthil honey --config <file.json> [--port <n>] [--count <n|0=forever>]\n")?
     std.sys.Stdio.write_out("  senthil canary-init --config <file.json> --name <n> --path <file>\n")?
@@ -1498,6 +1546,7 @@ pub fn cmd_simulate(cfg_path: str, input: str, parser: str) -> u8 needs { std.sy
 pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
     let _ = cmd_canary_check(cfg_path.clone())
+    let _ = periods_run_once(cfg_path.clone())
     let state_dir = cfg.state_dir.clone()
     let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
     let state_path = "${state_dir}/state.json"
@@ -1532,6 +1581,12 @@ pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         let csrc = SourceCfg { name: "canary".clone(), kind: "file".clone(), path: "${state_dir}/canary-events.jsonl".clone(), command: "".clone(), parser: "canary".clone() }
         let _ = try { run_source_file(csrc, cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), cfg.policy.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
             _ => std.sys.Stdio.eprintln("senthil: canary source failed")
+        }
+    }
+    if (try { std.sys.Fs.exists("${state_dir}/webtrap-events.jsonl".clone())? } catch { _ => false }) {
+        let wsrc = SourceCfg { name: "webtrap".clone(), kind: "file".clone(), path: "${state_dir}/webtrap-events.jsonl".clone(), command: "".clone(), parser: "webtrap".clone() }
+        let _ = try { run_source_file(wsrc, cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), cfg.policy.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
+            _ => std.sys.Stdio.eprintln("senthil: webtrap source failed")
         }
     }
     prune_state(mut mut_state, now_seconds(), cfg.alerts.dedup_window_seconds)
@@ -1942,6 +1997,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
         return cmd_storage(cfg_path)
     }
+    if cmd == "monitors" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("periods: --config required"); return 1 }
+        return cmd_periods_monitors(cfg_path)
+    }
+    if cmd == "incidents" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("periods: --config required"); return 1 }
+        return cmd_periods_incidents(cfg_path)
+    }
     if cmd == "report" {
         if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
         return cmd_report(cfg_path)
@@ -1974,8 +2037,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
         let bind = arg_value(args.clone(), "--bind")
         let auth = arg_value(args.clone(), "--auth")
         let auth_mode = if auth.is_empty() { "none".clone() } else { auth }
-        if auth_mode != "none" && auth_mode != "token" { std.sys.Stdio.eprintln("senthil: --auth must be none or token"); return 1 }
-        return cmd_web(cfg_path, bind, auth_mode)
+        if auth_mode != "none" && auth_mode != "token" && auth_mode != "password" { std.sys.Stdio.eprintln("periods: --auth must be none or token"); return 1 }
+        return cmd_periods_web(cfg_path, bind, auth_mode)
     }
     if cmd == "init" {
         let dir = arg_value(args.clone(), "--dir")
@@ -2825,6 +2888,9 @@ pub fn scaffold_config(host: str, state_dir: str) -> Config {
             HoneyCfg { name: "fake-ssh".clone(), port: 22222, banner: "SSH-2.0-OpenSSH_9.6\r\n".clone() }
         ],
         policy: PolicyCfg { allow_ips: ["127.0.0.1".clone(), "::1".clone()], suppress_ips: [], suppress_rules: [] },
+        monitors: .None,
+        analytics: .None,
+        traps: .None,
     }
 }
 
