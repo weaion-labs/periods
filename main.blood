@@ -2211,6 +2211,15 @@ tbody tr.sel td:first-child { padding-left: 10px; }
 .risk .track { width: 130px; height: 10px; }
 .risk .fill { height: 10px; }
 .risk .eyebrow { margin: 0; color: var(--red2); }
+.lead { color: #c9c7c2; font-size: 12px; line-height: 1.7; margin: 0 0 14px; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--rule); border: 1px solid var(--rule); margin: 0 0 18px; }
+.fact { background: var(--ground); padding: 9px 11px; min-width: 0; }
+.fact .k { color: var(--ink3); font: 500 9px/1.2 var(--cond); letter-spacing: .16em; text-transform: uppercase; }
+.fact .v { color: var(--ink); font-size: 11.5px; line-height: 1.5; margin-top: 4px; word-break: break-word; }
+.toggle { border: 0; background: none; color: var(--ink3); padding: 0; cursor: pointer; font: 10px/1.5 var(--mono); text-decoration: underline; text-decoration-color: var(--rule2); text-underline-offset: 3px; margin-top: 2px; }
+.toggle:hover { color: var(--red2); }
+.hidden { display: none; }
+.actions .copy { margin-left: 2px; text-decoration: none; }
 .ref { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 2px; }
 .copy { border: 0; background: none; color: var(--ink3); padding: 0; cursor: pointer; font: 10px/1.4 var(--mono); text-decoration: underline; text-decoration-color: var(--rule2); text-underline-offset: 3px; }
 .copy:hover { color: var(--red2); }
@@ -2330,27 +2339,71 @@ function renderDetail() {
   const d = byId('detail'); d.replaceChildren();
   const c = S.cases.find(x => x.id === S.selected);
   if (!c) { d.appendChild(el('div', 'empty', 'Select a case to inspect its record.')); return; }
+  const kp = String(c.key || '').split('|');
+  const source = kp.length >= 3 && kp[2] ? kp[2] : 'unknown source';
   d.appendChild(el('div', 'eyebrow', 'Case file'));
   d.appendChild(el('h2', '', c.title));
-  const m1 = el('div', 'meta'); m1.appendChild(document.createTextNode('severity ')); m1.appendChild(el('b', '', c.severity)); m1.appendChild(document.createTextNode(' · verdict ')); m1.appendChild(el('b', '', c.verdict)); m1.appendChild(document.createTextNode(' · score ')); m1.appendChild(el('b', '', c.score)); d.appendChild(m1);
-  d.appendChild(el('div', 'meta', 'status ' + c.status + ' · hits ' + c.count + ' · first ' + fmtTime(c.first_seen) + ' · last ' + fmtTime(c.last_seen)));
-  const ref = el('div', 'ref'); const kp = String(c.key || '').split('|'); const refText = kp.length >= 3 ? (kp[1] + ' · ' + (kp[2] || 'no source')) : c.id;
-  ref.appendChild(el('span', 'meta', 'ref ' + refText));
-  const copy = el('button', 'copy', 'copy case id'); copy.addEventListener('click', () => { if (navigator.clipboard) navigator.clipboard.writeText(c.id); copy.textContent = 'copied'; }); ref.appendChild(copy); d.appendChild(ref);
-  const risk = el('div', 'risk'); risk.appendChild(el('span', 'eyebrow', 'score')); risk.appendChild(scoreCell(c.score).firstChild); d.appendChild(risk);
-  if (c.summary && c.summary !== c.title) d.appendChild(el('div', 'meta', c.summary));
-  d.appendChild(el('div', 'section-h', 'Evidence'));
+  d.appendChild(el('p', 'lead', c.count + ' recorded event' + (c.count === 1 ? '' : 's') + ' from ' + source + '. Latest activity ' + fmtTime(c.last_seen) + '.'));
+  const facts = el('div', 'facts');
+  function fact(k, v) { const f = el('div', 'fact'); f.appendChild(el('div', 'k', k)); f.appendChild(el('div', 'v', v)); facts.appendChild(f); }
+  fact('Severity', c.severity);
+  fact('Status', c.status);
+  fact('Score', c.score);
+  fact('Events', c.count);
+  fact('Source', source);
+  fact('First seen', fmtTime(c.first_seen));
+  d.appendChild(facts);
+
+  d.appendChild(el('div', 'section-h', 'What happened'));
   const ev = el('ul', 'evidence'); const evs = c.evidence || [];
-  if (evs.length === 0) ev.appendChild(el('li', '', 'No evidence recorded.')); else for (const x of evs) ev.appendChild(el('li', '', x));
+  if (evs.length === 0) ev.appendChild(el('li', '', 'No evidence recorded.'));
+  else {
+    for (let i = 0; i < evs.length; i++) {
+      const li = el('li', '', evs[i]);
+      if (i >= 2) li.className = 'hidden';
+      ev.appendChild(li);
+    }
+  }
   d.appendChild(ev);
-  d.appendChild(el('div', 'section-h', 'Next steps'));
+  if (evs.length > 2) {
+    const btn = el('button', 'toggle', 'show all ' + evs.length + ' lines');
+    btn.addEventListener('click', () => {
+      const hidden = ev.querySelectorAll('li.hidden').length > 0;
+      const items = ev.querySelectorAll('li'); for (let i = 2; i < items.length; i++) items[i].className = hidden ? '' : 'hidden';
+      btn.textContent = hidden ? 'show fewer' : 'show all ' + evs.length + ' lines';
+    });
+    d.appendChild(btn);
+  }
+
+  d.appendChild(el('div', 'section-h', 'Next step'));
   const steps = el('ul', 'steps'); const ss = c.recommended_next_steps || [];
-  if (ss.length === 0) steps.appendChild(el('li', '', 'Review the case.')); else for (const x of ss) steps.appendChild(el('li', 'step', x));
+  if (ss.length === 0) steps.appendChild(el('li', '', 'Review the case.'));
+  else {
+    for (let i = 0; i < ss.length; i++) {
+      const li = el('li', 'step', ss[i]);
+      if (i >= 1) li.className = 'step hidden';
+      steps.appendChild(li);
+    }
+  }
   d.appendChild(steps);
+  if (ss.length > 1) {
+    const btn = el('button', 'toggle', 'more steps');
+    btn.addEventListener('click', () => {
+      const items = steps.querySelectorAll('li'); const hidden = items.length > 1 && items[1].className.indexOf('hidden') >= 0;
+      for (let i = 1; i < items.length; i++) items[i].className = hidden ? 'step' : 'step hidden';
+      btn.textContent = hidden ? 'fewer steps' : 'more steps';
+    });
+    d.appendChild(btn);
+  }
+
   const actions = el('div', 'actions');
   const btn = el('button', 'btn red', c.status === 'open' ? 'Resolve case' : 'Reopen case');
   btn.addEventListener('click', () => act(c.id, c.status === 'open' ? 'resolved' : 'open'));
-  actions.appendChild(btn); d.appendChild(actions);
+  actions.appendChild(btn);
+  const copy = el('button', 'copy', 'copy case id');
+  copy.addEventListener('click', () => { if (navigator.clipboard) navigator.clipboard.writeText(c.id); copy.textContent = 'copied'; });
+  actions.appendChild(copy);
+  d.appendChild(actions);
 }
 function render() { renderStats(); renderRows(); renderDetail(); }
 async function act(id, status) {
