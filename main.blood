@@ -407,7 +407,7 @@ pub fn parse_sshd_line(line: str, host: str, source: str) -> Option<Event> {
         return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_accepted".clone(), severity: "info".clone(), src_ip: ip, user: user, message: line.clone() })
     }
     if has(line, "Connection closed by authenticating user") || has(line, "maximum authentication attempts") || has(line, "Too many authentication failures") {
-        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_auth_close".clone(), severity: "low".clone(), src_ip: ip, user: user, message: line.clone() })
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_auth_close".clone(), severity: "info".clone(), src_ip: ip, user: user, message: line.clone() })
     }
     if has(line, "sudo:") || has(line, "session opened for user root") {
         return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "privileged_activity".clone(), severity: "low".clone(), src_ip: ip, user: user, message: line.clone() })
@@ -535,8 +535,8 @@ pub fn findings_for_event(ev: Event, mut state: State, now_sec: u64, window_seco
     if ev.kind == "ssh_auth_close" {
         out.push(Finding {
             rule_id: "SSH_AUTH_CLOSE".clone(),
-            severity: "low".clone(),
-            score: 10,
+            severity: "info".clone(),
+            score: 5,
             title: "SSH authentication connection closed".clone(),
             evidence: ev.message.clone(),
             src_ip: ev.src_ip.clone(),
@@ -1099,7 +1099,7 @@ pub fn process_line(line: str, host: str, source: str, parser: str, mut state: S
         while i < findings.len() {
             let f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
             let suppressed = is_suppressed(policy.clone(), f.clone())
-            if !suppressed {
+            if !suppressed && severity_rank(f.severity.clone()) >= 2 {
             let t = now_text()
             let c = upsert_case(mut state, host.clone(), f, t.clone())
             if should_alert_now(state.clone(), c.id.clone(), c.severity.clone(), dedup_window_seconds, now_sec) {
@@ -2425,10 +2425,10 @@ pub fn scaffold_config(host: str, state_dir: str) -> Config {
     }
 }
 
-pub fn unit_text(mode: str, bin_path: str, cfg_abs: str, state_abs: str, port: u16, honey: bool) -> str {
+pub fn unit_text(mode: str, bin_path: str, cfg_abs: str, state_abs: str, port: u16, kind: str) -> str {
     let s = "[Unit]\nDescription=Senthil observe-only security sentinel\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n"
     if mode == "system" { s.push("User=senthil\nGroup=senthil\n") }
-    let exec = if honey { "${bin_path} honey --config ${cfg_abs} --port ${port} --count 0" } else { "${bin_path} run-loop --config ${cfg_abs} --iterations 0" }
+    let exec = if kind == "honey" { "${bin_path} honey --config ${cfg_abs} --port ${port} --count 0" } else if kind == "web" { "${bin_path} web --config ${cfg_abs} --bind 127.0.0.1:8787" } else { "${bin_path} run-loop --config ${cfg_abs} --iterations 0" }
     s.push("ExecStart=${exec}\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\nPrivateTmp=yes\n")
     if mode == "system" { s.push("ProtectSystem=strict\nProtectHome=yes\n") }
     s.push("ReadWritePaths=${state_abs}\n\n[Install]\n")
@@ -2440,16 +2440,18 @@ pub fn write_service_units(cfg: Config, cfg_abs: str, mode: str, out_dir: str, b
     let _ = try { ensure_dir(out_dir.clone())? } catch { _ => { return false } }
     let cfg_dir = std.path.parent(cfg_abs.clone()) ?? "."
     let state_abs = if cfg.state_dir.starts_with("/") { cfg.state_dir.clone() } else { std.path.join(cfg_dir, cfg.state_dir.clone()) }
-    let main_unit = unit_text(mode.clone(), bin_path.clone(), cfg_abs.clone(), state_abs.clone(), 0, false)
+    let main_unit = unit_text(mode.clone(), bin_path.clone(), cfg_abs.clone(), state_abs.clone(), 0, "sentinel".clone())
     let ok1 = try { write_text_file("${out_dir}/senthil.service".clone(), main_unit)?; true } catch { _ => false }
     if !ok1 { return false }
     if cfg.honeyports.len() > 0 {
         let hp = cfg.honeyports.get_cloned(0) ?? HoneyCfg { name: "honey".clone(), port: 0, banner: "".clone() }
         if hp.port > 0 {
-            let hunit = unit_text(mode, bin_path, cfg_abs, state_abs, hp.port, true)
+            let hunit = unit_text(mode.clone(), bin_path.clone(), cfg_abs.clone(), state_abs.clone(), hp.port, "honey".clone())
             let _ = try { write_text_file("${out_dir}/senthil-honey.service".clone(), hunit)?; () } catch { _ => return false }
         }
     }
+    let wunit = unit_text(mode, bin_path, cfg_abs, state_abs, 0, "web".clone())
+    let _ = try { write_text_file("${out_dir}/senthil-web.service".clone(), wunit)?; () } catch { _ => return false }
     true
 }
 
@@ -2476,10 +2478,10 @@ pub fn cmd_init(dir_arg: str, mode: str, host_arg: str, bin_arg: str) -> u8 need
     let _ = try { std.sys.Stdio.write_out("init: state  -> ${state_dir}\n")? } catch { _ => () }
     let _ = try { std.sys.Stdio.write_out("init: units  -> ${unit_dir}\n")? } catch { _ => () }
     if mode == "system" {
-        let _ = try { std.sys.Stdio.write_out("next: sudo cp ${unit_dir}/*.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now senthil.service senthil-honey.service\n")? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("next: sudo cp ${unit_dir}/*.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now senthil.service senthil-honey.service senthil-web.service\n")? } catch { _ => () }
         let _ = try { std.sys.Stdio.write_out("note: create a dedicated system user/group 'senthil' and give it read access to the journal/logs first.\n")? } catch { _ => () }
     } else {
-        let _ = try { std.sys.Stdio.write_out("next: cp ${unit_dir}/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now senthil.service senthil-honey.service\n")? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("next: cp ${unit_dir}/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now senthil.service senthil-honey.service senthil-web.service\n")? } catch { _ => () }
     }
     0
 }

@@ -136,7 +136,7 @@ blood run -- init --dir ./senthil --mode system --host my-server
 blood run -- service --config ./senthil/senthil.json --mode system --out ./units
 ```
 
-`init` writes `senthil.json`, `var/`, and `systemd/senthil.service` plus `systemd/senthil-honey.service` when a honeyport is configured. It does not start or install anything.
+`init` writes `senthil.json`, `var/`, `systemd/senthil.service`, `systemd/senthil-web.service`, and `systemd/senthil-honey.service` when a honeyport is configured. It does not start or install anything. Units are generated for the sentinel, honeyport listener, and loopback web dashboard (`senthil.service`, `senthil-honey.service`, `senthil-web.service`).
 
 ## Config
 
