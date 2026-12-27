@@ -1,0 +1,944 @@
+namespace senthil
+
+// Senthil v1: observe-only local security sentinel.
+// Reads logs/command output, scores events, tracks cases, sends alerts.
+// No enforcement actions. No privileged operations.
+
+@derive(std.Json)
+pub struct SourceCfg {
+    name: str,
+    kind: str,
+    path: str,
+    command: str,
+    parser: str,
+}
+
+@derive(std.Json)
+pub struct ChannelCfg {
+    name: str,
+    kind: str,
+    min_severity: str,
+    path: str,
+    command: str,
+    pass_payload_stdin: bool,
+    rate_limit_per_hour: u64,
+}
+
+@derive(std.Json)
+pub struct AlertsCfg {
+    dedup_window_seconds: u64,
+    channels: Vec<ChannelCfg>,
+}
+
+@derive(std.Json)
+pub struct AiCfg {
+    enabled: bool,
+    mode: str,
+    command: str,
+    prompt_file: str,
+}
+
+@derive(std.Json)
+pub struct AiAdvice {
+    verdict: str,
+    confidence: str,
+    summary: str,
+    recommended_next_step: str,
+}
+
+@derive(std.Json)
+pub struct HoneyCfg {
+    name: str,
+    port: u16,
+    banner: str,
+}
+
+@derive(std.Json)
+pub struct Config {
+    name: str,
+    host: str,
+    poll_seconds: u64,
+    state_dir: str,
+    sources: Vec<SourceCfg>,
+    alerts: AlertsCfg,
+    ai: AiCfg,
+    honeyports: Vec<HoneyCfg>,
+}
+
+@derive(std.Json)
+pub struct Event {
+    time: str,
+    host: str,
+    source: str,
+    kind: str,
+    severity: str,
+    src_ip: str,
+    user: str,
+    message: str,
+}
+
+@derive(std.Json)
+pub struct Finding {
+    rule_id: str,
+    severity: str,
+    score: u64,
+    title: str,
+    evidence: str,
+    src_ip: str,
+    user: str,
+}
+
+@derive(std.Json)
+pub struct Case {
+    id: str,
+    key: str,
+    status: str,
+    severity: str,
+    score: u64,
+    verdict: str,
+    title: str,
+    summary: str,
+    first_seen: str,
+    last_seen: str,
+    count: u64,
+    evidence: Vec<str>,
+    recommended_next_steps: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Alert {
+    id: str,
+    case_id: str,
+    time: str,
+    host: str,
+    severity: str,
+    verdict: str,
+    score: u64,
+    title: str,
+    summary: str,
+    evidence: Vec<str>,
+    recommended_next_steps: Vec<str>,
+    source: str,
+}
+
+@derive(std.Json)
+pub struct State {
+    offset_by_source: Map<str, u64>,
+    fail_count_by_ip: Map<str, u64>,
+    last_alert_by_case: Map<str, u64>,
+    cases: Vec<Case>,
+}
+
+pub fn default_state() -> State {
+    State {
+        offset_by_source: Map.new(),
+        fail_count_by_ip: Map.new(),
+        last_alert_by_case: Map.new(),
+        cases: [],
+    }
+}
+
+pub fn severity_rank(s: str) -> u64 {
+    if s == "critical" { return 5 }
+    if s == "high" { return 4 }
+    if s == "medium" { return 3 }
+    if s == "low" { return 2 }
+    1
+}
+
+pub fn severity_name(score: u64) -> str {
+    if score >= 90 { return "critical" }
+    if score >= 70 { return "high" }
+    if score >= 40 { return "medium" }
+    if score >= 15 { return "low" }
+    "info"
+}
+
+pub fn verdict_for(score: u64) -> str {
+    if score >= 90 { return "active_attack" }
+    if score >= 70 { return "likely_attack" }
+    if score >= 40 { return "suspicious" }
+    if score >= 15 { return "needs_review" }
+    "benign"
+}
+
+pub fn now_text() -> str needs { std.sys.Clock } {
+    std.text.show(std.sys.Clock.now())
+}
+
+pub fn clamp_score(n: u64) -> u64 {
+    if n > 100 { 100 } else { n }
+}
+
+pub fn has(hay: str, needle: str) -> bool {
+    hay.contains(needle)
+}
+
+pub fn is_space(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+pub fn char_to_str(c: u32) -> str {
+    if c < 128 {
+        let bytes = Vec.new<u8>()
+        bytes.push(c.to_u8())
+        let out = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "" }
+        return out
+    }
+    ""
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    for c in s.chars() {
+        if is_space(c) {
+            if !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(char_to_str(c))
+        }
+    }
+    if !cur.is_empty() { out.push(cur.clone()) }
+    out
+}
+
+pub fn clean_ip_token(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let keep = (c >= 48 && c <= 57) || c == 46 || c == 58 || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if keep { out.push(char_to_str(c)) }
+    }
+    out
+}
+
+pub fn looks_like_ip(s: str) -> bool {
+    let dots: u64 = 0
+    let digits: u64 = 0
+    let colons: u64 = 0
+    for c in s.chars() {
+        if c >= 48 && c <= 57 { digits = digits + 1 }
+        else if c == 46 { dots = dots + 1 }
+        else if c == 58 { colons = colons + 1 }
+    }
+    (dots >= 3 && digits >= 4) || (colons >= 2 && digits >= 1)
+}
+
+pub fn extract_ip(line: str) -> str {
+    let parts = split_ws(line)
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts.get_cloned(i) ?? ""
+        if p == "from" && i + 1 < parts.len() {
+            let cand = clean_ip_token(parts.get_cloned(i + 1) ?? "")
+            if looks_like_ip(cand) { return cand }
+        }
+        if p.starts_with("rhost=") {
+            let cand = clean_ip_token(p.replace("rhost=", ""))
+            if looks_like_ip(cand) { return cand }
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < parts.len() {
+        let cand = clean_ip_token(parts.get_cloned(j) ?? "")
+        if looks_like_ip(cand) { return cand }
+        j = j + 1
+    }
+    ""
+}
+
+pub fn clean_user_token(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        if keep { out.push(char_to_str(c)) }
+    }
+    out
+}
+
+pub fn extract_user(line: str) -> str {
+    let parts = split_ws(line)
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts.get_cloned(i) ?? ""
+        if p == "user" && i + 1 < parts.len() {
+            let cand = clean_user_token(parts.get_cloned(i + 1) ?? "")
+            if !cand.is_empty() && cand != "from" { return cand }
+        }
+        if p == "for" && i + 1 < parts.len() {
+            let next = parts.get_cloned(i + 1) ?? ""
+            if next == "invalid" {
+                if i + 3 < parts.len() && (parts.get_cloned(i + 2) ?? "") == "user" {
+                    return clean_user_token(parts.get_cloned(i + 3) ?? "")
+                }
+            } else if next != "from" {
+                return clean_user_token(next)
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn parse_sshd_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    let ip = extract_ip(line)
+    let user = extract_user(line)
+    let kind = "auth.log"
+    let sev = "info"
+    if has(line, "Failed password") || has(line, "authentication failure") {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_failed_password".clone(), severity: "medium".clone(), src_ip: ip, user: user, message: line.clone() })
+    }
+    if has(line, "Invalid user") {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_invalid_user".clone(), severity: "medium".clone(), src_ip: ip, user: user, message: line.clone() })
+    }
+    if has(line, "Accepted password") || has(line, "Accepted publickey") {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_accepted".clone(), severity: "info".clone(), src_ip: ip, user: user, message: line.clone() })
+    }
+    if has(line, "Connection closed by authenticating user") || has(line, "maximum authentication attempts") || has(line, "Too many authentication failures") {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "ssh_auth_close".clone(), severity: "low".clone(), src_ip: ip, user: user, message: line.clone() })
+    }
+    if has(line, "sudo:") || has(line, "session opened for user root") {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "privileged_activity".clone(), severity: "low".clone(), src_ip: ip, user: user, message: line.clone() })
+    }
+    .None
+}
+
+pub fn parse_jsonl_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    let parsed = try { std.json.decode<Event>(line)? } catch { _ => Event { time: "", host: host.clone(), source: source.clone(), kind: "raw".clone(), severity: "info".clone(), src_ip: "", user: "", message: line.clone() } }
+    // If it decoded but looks empty, treat as raw.
+    if parsed.message.is_empty() && parsed.kind == "" {
+        return .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "raw".clone(), severity: "info".clone(), src_ip: "", user: "", message: line.clone() })
+    }
+    .Some(parsed)
+}
+
+pub fn parse_raw_line(line: str, host: str, source: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    .Some(Event { time: "", host: host.clone(), source: source.clone(), kind: "raw".clone(), severity: "info".clone(), src_ip: extract_ip(line), user: "", message: line.clone() })
+}
+
+pub fn parse_line(parser: str, line: str, host: str, source: str) -> Option<Event> {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    if parser == "sshd" { return parse_sshd_line(t, host, source) }
+    if parser == "jsonl" { return parse_jsonl_line(t, host, source) }
+    parse_raw_line(t, host, source)
+}
+
+pub fn findings_for_event(ev: Event, mut state: State) -> Vec<Finding> {
+    let out = Vec.new<Finding>()
+    if ev.kind == "ssh_failed_password" || ev.kind == "ssh_invalid_user" {
+        let ip = ev.src_ip.clone()
+        let prev = state.fail_count_by_ip.lookup(ip) ?? 0
+        let next = prev + 1
+        state.fail_count_by_ip.insert(ip.clone(), next)
+        out.push(Finding {
+            rule_id: "SSH_AUTH_FAILURE".clone(),
+            severity: "medium".clone(),
+            score: 15,
+            title: "SSH authentication failure".clone(),
+            evidence: ev.message.clone(),
+            src_ip: ip.clone(),
+            user: ev.user.clone(),
+        })
+        if next >= 5 {
+            out.push(Finding {
+                rule_id: "SSH_FAIL_BURST".clone(),
+                severity: "high".clone(),
+                score: 70,
+                title: "SSH failure burst from one IP".clone(),
+                evidence: "failures=$next ip=$ip".clone(),
+                src_ip: ip.clone(),
+                user: ev.user.clone(),
+            })
+        }
+        return out
+    }
+    if ev.kind == "ssh_auth_close" {
+        out.push(Finding {
+            rule_id: "SSH_AUTH_CLOSE".clone(),
+            severity: "low".clone(),
+            score: 10,
+            title: "SSH authentication connection closed".clone(),
+            evidence: ev.message.clone(),
+            src_ip: ev.src_ip.clone(),
+            user: ev.user.clone(),
+        })
+        return out
+    }
+    if ev.kind == "ssh_accepted" {
+        let ip = ev.src_ip.clone()
+        let fails = state.fail_count_by_ip.lookup(ip) ?? 0
+        if fails >= 3 {
+            out.push(Finding {
+                rule_id: "SSH_SUCCESS_AFTER_FAILURES".clone(),
+                severity: "critical".clone(),
+                score: 95,
+                title: "SSH success after repeated failures".clone(),
+                evidence: "ip=$ip failures_before_success=$fails".clone(),
+                src_ip: ip.clone(),
+                user: ev.user.clone(),
+            })
+        } else {
+            out.push(Finding {
+                rule_id: "SSH_SUCCESS".clone(),
+                severity: "info".clone(),
+                score: 2,
+                title: "SSH login success observed".clone(),
+                evidence: ev.message.clone(),
+                src_ip: ip.clone(),
+                user: ev.user.clone(),
+            })
+        }
+        // reset counter after success
+        if !ip.is_empty() { state.fail_count_by_ip.insert(ip, 0) }
+        return out
+    }
+    if ev.kind == "honeyport_connect" {
+        out.push(Finding {
+            rule_id: "HONEYPORT_HIT".clone(),
+            severity: "high".clone(),
+            score: 75,
+            title: "Honeyport connection observed".clone(),
+            evidence: ev.message.clone(),
+            src_ip: ev.src_ip.clone(),
+            user: "".clone(),
+        })
+        return out
+    }
+    if ev.kind == "privileged_activity" {
+        out.push(Finding {
+            rule_id: "PRIVILEGED_ACTIVITY".clone(),
+            severity: "medium".clone(),
+            score: 35,
+            title: "Privileged activity observed".clone(),
+            evidence: ev.message.clone(),
+            src_ip: ev.src_ip.clone(),
+            user: ev.user.clone(),
+        })
+        return out
+    }
+    out
+}
+
+pub fn case_key(host: str, rule_id: str, ip: str) -> str {
+    let k = host.clone()
+    k.push("|")
+    k.push(rule_id)
+    k.push("|")
+    k.push(ip)
+    k
+}
+
+pub fn make_case_id(host: str, rule_id: str, ip: str, t: str) -> str {
+    let id = "case-"
+    id.push(host)
+    id.push("-")
+    id.push(rule_id)
+    id.push("-")
+    if ip.is_empty() { id.push("unknown") } else { id.push(ip) }
+    id.push("-")
+    id.push(t)
+    id
+}
+
+pub fn recommendations_for(rule_id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if rule_id == "SSH_AUTH_FAILURE" || rule_id == "SSH_FAIL_BURST" {
+        out.push("Review auth logs and confirm source IP ownership.".clone())
+        out.push("Check fail2ban/firewall status and existing blocks.".clone())
+        out.push("Verify no successful login followed this burst.".clone())
+        return out
+    }
+    if rule_id == "SSH_SUCCESS_AFTER_FAILURES" {
+        out.push("Treat as high priority: verify the account and source IP.".clone())
+        out.push("Check for new SSH keys, sudo use, and unusual sessions.".clone())
+        out.push("Rotate credentials if the login was not expected.".clone())
+        return out
+    }
+    if rule_id == "HONEYPORT_HIT" {
+        out.push("Inspect the source IP and any repeated touches across hosts.".clone())
+        out.push("Capture the banner/payload and correlate with firewall logs.".clone())
+        out.push("Consider blocking only after corroborating evidence.".clone())
+        return out
+    }
+    if rule_id == "PRIVILEGED_ACTIVITY" {
+        out.push("Confirm the privileged action was expected.".clone())
+        out.push("Review the initiating user and session source.".clone())
+        return out
+    }
+    out.push("Review evidence and decide if escalation is needed.".clone())
+    out
+}
+
+pub fn upsert_case(mut state: State, host: str, f: Finding, t: str) -> Case {
+    let key = case_key(host.clone(), f.rule_id.clone(), f.src_ip.clone())
+    let i: u64 = 0
+    while i < state.cases.len() {
+        let c = state.cases.get_cloned(i) ?? Case { id: "".clone(), key: "".clone(), status: "open".clone(), severity: "info".clone(), score: 0, verdict: "benign".clone(), title: "".clone(), summary: "".clone(), first_seen: "".clone(), last_seen: "".clone(), count: 0, evidence: [], recommended_next_steps: [] }
+        if c.key == key && c.status != "resolved" {
+            let score = clamp_score(c.score + f.score)
+            let sev = severity_name(score)
+            let verdict = verdict_for(score)
+            let evidence = c.evidence.clone()
+            if evidence.len() < 20 { evidence.push(f.evidence.clone()) }
+            let updated = Case {
+                id: c.id.clone(),
+                key: c.key.clone(),
+                status: "open".clone(),
+                severity: sev.clone(),
+                score: score,
+                verdict: verdict.clone(),
+                title: f.title.clone(),
+                summary: f.title.clone(),
+                first_seen: c.first_seen.clone(),
+                last_seen: t.clone(),
+                count: c.count + 1,
+                evidence: evidence,
+                recommended_next_steps: recommendations_for(f.rule_id.clone()),
+            }
+            // replace
+            let new_cases = Vec.new<Case>()
+            let j: u64 = 0
+            while j < state.cases.len() {
+                if j == i {
+                    new_cases.push(updated.clone())
+                } else {
+                    new_cases.push(state.cases.get_cloned(j) ?? updated.clone())
+                }
+                j = j + 1
+            }
+            state.cases = new_cases
+            return updated
+        }
+        i = i + 1
+    }
+    let score = clamp_score(f.score)
+    let c = Case {
+        id: make_case_id(host, f.rule_id.clone(), f.src_ip.clone(), t.clone()),
+        key: key,
+        status: "open".clone(),
+        severity: severity_name(score).clone(),
+        score: score,
+        verdict: verdict_for(score).clone(),
+        title: f.title.clone(),
+        summary: f.title.clone(),
+        first_seen: t.clone(),
+        last_seen: t.clone(),
+        count: 1,
+        evidence: [f.evidence.clone()],
+        recommended_next_steps: recommendations_for(f.rule_id),
+    }
+    state.cases.push(c.clone())
+    c
+}
+
+pub fn resolve_env_value(v: str) -> str needs { std.sys.Env } {
+    let prefix = "$"
+    let mutp = prefix.clone()
+    mutp.push("{")
+    if v.starts_with(mutp.clone()) && v.ends_with("}") {
+        let name = v.replace(mutp, "").replace("}", "")
+        return std.sys.Env.var(name) ?? ""
+    }
+    v.clone()
+}
+
+pub fn should_alert(mut state: State, case_id: str, severity: str, dedup_window_seconds: u64, now_tick: u64) -> bool {
+    let min_rank: u64 = 2 // low and above by default
+    if severity_rank(severity) < min_rank { return false }
+    let last = state.last_alert_by_case.lookup(case_id.clone()) ?? 0
+    if last == 0 || now_tick > last + dedup_window_seconds {
+        state.last_alert_by_case.insert(case_id.clone(), now_tick)
+        return true
+    }
+    false
+}
+
+pub fn alert_from_case(host: str, c: Case, t: str) -> Alert {
+    Alert {
+        id: "alert-${t}-${c.id}".clone(),
+        case_id: c.id.clone(),
+        time: t.clone(),
+        host: host.clone(),
+        severity: c.severity.clone(),
+        verdict: c.verdict.clone(),
+        score: c.score,
+        title: c.title.clone(),
+        summary: c.summary.clone(),
+        evidence: c.evidence.clone(),
+        recommended_next_steps: c.recommended_next_steps.clone(),
+        source: "senthil-v1".clone(),
+    }
+}
+
+pub fn render_alert_text(a: Alert) -> str {
+    let s = "[${a.severity}] ${a.title} (host=${a.host} score=${a.score} verdict=${a.verdict} case=${a.case_id})\n"
+    s.push("${a.summary}\n")
+    let i: u64 = 0
+    while i < a.evidence.len() {
+        let e = a.evidence.get_cloned(i) ?? ""
+        s.push("- evidence: $e\n")
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < a.recommended_next_steps.len() {
+        let step = a.recommended_next_steps.get_cloned(j) ?? ""
+        s.push("- next: $step\n")
+        j = j + 1
+    }
+    s
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(path)?
+    }
+}
+
+pub fn append_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let existing = if std.sys.Fs.exists(path.clone())? { std.sys.Fs.read_text(path.clone())? } else { "" }
+    let next = existing
+    next.push(content)
+    std.sys.Fs.write(path, std.bytes.of_str(next))?
+}
+
+pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+pub fn ai_advise(cfg: AiCfg, a: Alert, state_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !cfg.enabled { return "" }
+    if cfg.mode != "command" { return "" }
+    if cfg.command.is_empty() { return "" }
+    let prompt_path = if cfg.prompt_file.is_empty() { "${state_dir}/ai-prompt.json" } else { cfg.prompt_file.clone() }
+    let payload = std.json.encode(a)
+    let _ = try { write_text_file(prompt_path.clone(), payload)? } catch { _ => () }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, cfg.command.clone())
+    let env = Vec.new<str>()
+    env.push("SENTHIL_AI_PROMPT_FILE=${prompt_path}")
+    env.push("SENTHIL_AI_CASE_ID=${a.case_id}")
+    cmd.env = .Some(env)
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return "" }
+    let txt = out.stdout.trim()
+    if txt.is_empty() { return "" }
+    let advice = try { std.json.decode<AiAdvice>(txt)? } catch { _ => AiAdvice { verdict: "".clone(), confidence: "".clone(), summary: txt.clone(), recommended_next_step: "".clone() } }
+    let s = "ai_verdict=${advice.verdict} confidence=${advice.confidence} summary=${advice.summary}"
+    if !advice.recommended_next_step.is_empty() {
+        s.push(" next=${advice.recommended_next_step}")
+    }
+    s
+}
+
+pub fn dispatch_alert(a: Alert, ch: ChannelCfg, state_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if severity_rank(a.severity.clone()) < severity_rank(ch.min_severity.clone()) {
+        return
+    }
+    let payload = std.json.encode(a.clone())
+    let text = render_alert_text(a.clone())
+    if ch.kind == "stdout" {
+        std.sys.Stdio.write_out(payload.clone())?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    if ch.kind == "file" {
+        let path = if ch.path.is_empty() { "${state_dir}/alerts.jsonl" } else { ch.path.clone() }
+        let line = payload.clone()
+        line.push("\n")
+        append_file(path, line)?
+        return
+    }
+    if ch.kind == "exec" {
+        if ch.command.is_empty() { return }
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, ch.command.clone())
+        let env = Vec.new<str>()
+        env.push("SENTHIL_ALERT_JSON=${payload}")
+        env.push("SENTHIL_ALERT_TEXT=${text}")
+        env.push("SENTHIL_ALERT_TITLE=${a.title}")
+        env.push("SENTHIL_ALERT_SEVERITY=${a.severity}")
+        env.push("SENTHIL_ALERT_CASE_ID=${a.case_id}")
+        env.push("SENTHIL_ALERT_VERDICT=${a.verdict}")
+        // user env overrides/additions
+        // no dynamic iteration over map in config; keep simple: resolve common tokens in command via env vars above
+        cmd.env = .Some(env)
+        let _ = std.sys.Process.run(cmd)?
+        return
+    }
+    // unknown channel type: ignore
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<Config>(text)?
+}
+
+pub fn load_state(path: str) -> State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path.clone())? {
+        return default_state()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let st = try { std.json.decode<State>(text)? } catch { _ => default_state() }
+    st
+}
+
+pub fn save_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(st)
+    write_text_file(path, text)?
+}
+
+pub fn process_line(line: str, host: str, source: str, parser: str, mut state: State, channels: Vec<ChannelCfg>, ai: AiCfg, state_dir: str, dedup_window_seconds: u64, tick: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let ev_opt = parse_line(parser, line, host.clone(), source)
+    if ev_opt is .Some(ev) {
+        let findings = findings_for_event(ev, mut state)
+        let i: u64 = 0
+        while i < findings.len() {
+            let f = findings.get_cloned(i) ?? Finding { rule_id: "".clone(), severity: "info".clone(), score: 0, title: "".clone(), evidence: "".clone(), src_ip: "".clone(), user: "".clone() }
+            let t = now_text()
+            let c = upsert_case(mut state, host.clone(), f, t.clone())
+            if should_alert(mut state, c.id.clone(), c.severity.clone(), dedup_window_seconds, tick) {
+                let a0 = alert_from_case(host.clone(), c, t)
+                let advice = ai_advise(ai.clone(), a0.clone(), state_dir.clone())
+                let a = if advice.is_empty() { a0 } else {
+                    let ev = a0.evidence.clone()
+                    ev.push(advice.clone())
+                    Alert { id: a0.id.clone(), case_id: a0.case_id.clone(), time: a0.time.clone(), host: a0.host.clone(), severity: a0.severity.clone(), verdict: a0.verdict.clone(), score: a0.score, title: a0.title.clone(), summary: a0.summary.clone(), evidence: ev, recommended_next_steps: a0.recommended_next_steps.clone(), source: a0.source.clone() }
+                }
+                let j: u64 = 0
+                while j < channels.len() {
+                    let ch = channels.get_cloned(j) ?? ChannelCfg { name: "".clone(), kind: "stdout".clone(), min_severity: "high".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+                    dispatch_alert(a.clone(), ch, state_dir.clone())?
+                    j = j + 1
+                }
+                let alert_line = std.json.encode(a)
+                let al = alert_line.clone()
+                al.push("\n")
+                append_file("${state_dir}/alerts-log.jsonl", al)?
+            }
+            i = i + 1
+        }
+    }
+}
+
+pub fn process_text(text: str, host: str, source: str, parser: str, mut state: State, channels: Vec<ChannelCfg>, ai: AiCfg, state_dir: str, dedup_window_seconds: u64, tick: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    for line in text.lines() {
+        process_line(line, host.clone(), source.clone(), parser.clone(), mut state, channels.clone(), ai.clone(), state_dir.clone(), dedup_window_seconds, tick)?
+    }
+}
+
+pub fn run_source_file(src: SourceCfg, host: str, mut state: State, channels: Vec<ChannelCfg>, ai: AiCfg, state_dir: str, dedup_window_seconds: u64, tick: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !std.sys.Fs.exists(src.path.clone())? {
+        std.sys.Stdio.eprintln("senthil: source missing: ${src.path}")
+        return
+    }
+    let text = std.sys.Fs.read_text(src.path.clone())?
+    let last = state.offset_by_source.lookup(src.name.clone()) ?? 0
+    let total = text.len()
+    if total <= last {
+        return
+    }
+    // simple approach: process tail by slicing bytes via lines and skipping consumed prefix length
+    // for v1 we keep it simple: if offset is 0 process all; else process from offset by taking suffix
+    let chunk = if last == 0 { text.clone() } else { (text[last..total]).clone() }
+    process_text(chunk, host, src.name.clone(), src.parser.clone(), mut state, channels, ai, state_dir, dedup_window_seconds, tick)?
+    state.offset_by_source.insert(src.name.clone(), total)
+}
+
+pub fn run_source_command(src: SourceCfg, host: str, mut state: State, channels: Vec<ChannelCfg>, ai: AiCfg, state_dir: str, dedup_window_seconds: u64, tick: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if src.command.is_empty() { return }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, src.command.clone())
+    let out = std.sys.Process.run(cmd)?
+    process_text(out.stdout, host, src.name.clone(), src.parser.clone(), mut state, channels, ai, state_dir, dedup_window_seconds, tick)?
+}
+
+pub fn simulate_file(path: str, parser: str, host: str, mut state: State, channels: Vec<ChannelCfg>, ai: AiCfg, state_dir: str, dedup_window_seconds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    process_text(text, host, "simulate".clone(), parser, mut state, channels, ai, state_dir, dedup_window_seconds, 1)?
+}
+
+pub fn arg_value(args: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        if a == name && i + 1 < args.len() {
+            return args.get_cloned(i + 1) ?? ""
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn has_arg(args: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if (args.get_cloned(i) ?? "") == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn default_config() -> Config {
+    Config {
+        name: "senthil".clone(),
+        host: "localhost".clone(),
+        poll_seconds: 5,
+        state_dir: "./var".clone(),
+        sources: [],
+        alerts: AlertsCfg {
+            dedup_window_seconds: 300,
+            channels: [
+                ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+            ],
+        },
+        ai: AiCfg { enabled: false, mode: "command".clone(), command: "".clone(), prompt_file: "".clone() },
+        honeyports: [],
+    }
+}
+
+pub fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("senthil v1 (observe-only)\n")?
+    std.sys.Stdio.write_out("Usage:\n")?
+    std.sys.Stdio.write_out("  senthil check --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil simulate --config <file.json> --input <logfile> [--parser sshd|jsonl|raw]\n")?
+    std.sys.Stdio.write_out("  senthil run-once --config <file.json>\n")?
+    std.sys.Stdio.write_out("  senthil test-alert --config <file.json>\n")?
+}
+
+pub fn cmd_check(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = try { load_config(cfg_path.clone())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("senthil: failed to load config: ${cfg_path}")
+            return 1
+        }
+    }
+    let msg = "config ok: name=${cfg.name} host=${cfg.host} sources=${cfg.sources.len()} channels=${cfg.alerts.channels.len()}\n"
+    let _ = try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+    0
+}
+
+pub fn cmd_test_alert(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let a = Alert {
+        id: "alert-test".clone(),
+        case_id: "case-test".clone(),
+        time: "now".clone(),
+        host: cfg.host.clone(),
+        severity: "high".clone(),
+        verdict: "suspicious".clone(),
+        score: 50,
+        title: "Senthil test alert".clone(),
+        summary: "This is a test alert from Senthil v1.".clone(),
+        evidence: ["manual test-alert command".clone()],
+        recommended_next_steps: ["Confirm the alert reached your channel.".clone()],
+        source: "senthil-v1".clone(),
+    }
+    let i: u64 = 0
+    while i < cfg.alerts.channels.len() {
+        let ch = cfg.alerts.channels.get_cloned(i) ?? ChannelCfg { name: "console".clone(), kind: "stdout".clone(), min_severity: "low".clone(), path: "".clone(), command: "".clone(), pass_payload_stdin: false, rate_limit_per_hour: 0 }
+        let r = try { dispatch_alert(a.clone(), ch, cfg.state_dir.clone())? } catch { _ => () }
+        r
+        i = i + 1
+    }
+    0
+}
+
+pub fn cmd_simulate(cfg_path: str, input: str, parser: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => default_config() }
+    let state_dir = cfg.state_dir.clone()
+    let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
+    let state_path = "${state_dir}/state.json"
+    let mut_state = try { load_state(state_path.clone())? } catch { _ => default_state() }
+    let use_parser = if parser.is_empty() { "sshd" } else { parser }
+    let r = try { simulate_file(input.clone(), use_parser.clone(), cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("senthil: simulate failed for ${input}")
+            return 1
+        }
+    }
+    r
+    let _ = try { save_state(state_path, mut_state)? } catch { _ => () }
+    std.sys.Stdio.eprintln("senthil: simulate complete")
+    0
+}
+
+pub fn cmd_run_once(cfg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let cfg = try { load_config(cfg_path.clone())? } catch { _ => { std.sys.Stdio.eprintln("senthil: bad config: ${cfg_path}"); return 1 } }
+    let state_dir = cfg.state_dir.clone()
+    let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
+    let state_path = "${state_dir}/state.json"
+    let mut_state = try { load_state(state_path.clone())? } catch { _ => default_state() }
+    let tick = 1
+    let i: u64 = 0
+    while i < cfg.sources.len() {
+        let src = cfg.sources.get_cloned(i) ?? SourceCfg { name: "unknown".clone(), kind: "file".clone(), path: "".clone(), command: "".clone(), parser: "raw".clone() }
+        if src.kind == "file" {
+            let _ = try { run_source_file(src.clone(), cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
+                _ => std.sys.Stdio.eprintln("senthil: source failed: ${src.name}")
+            }
+        }
+        if src.kind == "command" {
+            let _ = try { run_source_command(src.clone(), cfg.host.clone(), mut mut_state, cfg.alerts.channels.clone(), cfg.ai.clone(), state_dir.clone(), cfg.alerts.dedup_window_seconds, tick)? } catch {
+                _ => std.sys.Stdio.eprintln("senthil: command source failed: ${src.name}")
+            }
+        }
+        i = i + 1
+    }
+    let _ = try { save_state(state_path, mut_state)? } catch { _ => () }
+    std.sys.Stdio.eprintln("senthil: run-once complete")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let cmd = if args.len() > 0 { args.get_cloned(0) ?? "" } else { "" }
+    let cfg_path = arg_value(args.clone(), "--config")
+    if cmd == "" || cmd == "help" || cmd == "--help" {
+        let _ = try { print_usage()? } catch { _ => () }
+        return 0
+    }
+    if cmd == "check" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_check(cfg_path)
+    }
+    if cmd == "test-alert" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_test_alert(cfg_path)
+    }
+    if cmd == "simulate" {
+        let input = arg_value(args.clone(), "--input")
+        let parser = arg_value(args.clone(), "--parser")
+        let cfg = if cfg_path.is_empty() { "" } else { cfg_path }
+        if input.is_empty() { std.sys.Stdio.eprintln("senthil: --input required"); return 1 }
+        if cfg.is_empty() {
+            // use default config, but write to local var
+            let d = default_config()
+            let state_dir = d.state_dir.clone()
+            let _ = try { ensure_dir(state_dir.clone())? } catch { _ => () }
+            let state_path = "${state_dir}/state.json"
+            let mut_state = try { load_state(state_path.clone())? } catch { _ => default_state() }
+            let use_parser = if parser.is_empty() { "sshd" } else { parser }
+            let _ = try { simulate_file(input, use_parser, d.host.clone(), mut mut_state, d.alerts.channels.clone(), d.ai.clone(), state_dir.clone(), d.alerts.dedup_window_seconds)? } catch { _ => { std.sys.Stdio.eprintln("senthil: simulate failed"); return 1 } }
+            let _ = try { save_state(state_path, mut_state)? } catch { _ => () }
+            std.sys.Stdio.eprintln("senthil: simulate complete")
+            return 0
+        }
+        return cmd_simulate(cfg, input, parser)
+    }
+    if cmd == "run-once" {
+        if cfg_path.is_empty() { std.sys.Stdio.eprintln("senthil: --config required"); return 1 }
+        return cmd_run_once(cfg_path)
+    }
+    std.sys.Stdio.eprintln("senthil: unknown command: ${cmd}")
+    let _ = try { print_usage()? } catch { _ => () }
+    1
+}
