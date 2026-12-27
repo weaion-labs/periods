@@ -82,6 +82,7 @@ pub struct WebBundle {
     host: str,
     time: str,
     cases: Vec<Case>,
+    auth: bool,
 }
 
 @derive(std.Json)
@@ -1887,10 +1888,10 @@ pub fn send_http(fd: std.os.Fd, resp: str) needs { std.sys.Net } {
     let _ = try { std.sys.Net.send(fd, std.bytes.of_str(resp))? } catch { _ => () }
 }
 
-pub fn web_state_json(cfg_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+pub fn web_state_json(cfg_path: str, auth_required: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
     let cfg = try { load_config(cfg_path.clone())? } catch { _ => default_config() }
     let st = try { load_state("${cfg.state_dir}/state.json".clone())? } catch { _ => default_state() }
-    std.json.encode(WebBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone() })
+    std.json.encode(WebBundle { host: cfg.host.clone(), time: now_text(), cases: st.cases.clone(), auth: auth_required })
 }
 
 pub fn web_update_case_status(cfg_path: str, id: str, status: str) -> bool needs { std.sys.Fs } {
@@ -1972,7 +1973,7 @@ pub fn serve_web_client(fd: std.os.Fd, cfg_path: str, auth_required: bool, token
             send_http(fd, http_response(401, "application/json", "{\"error\":\"auth required\"}", ""))
             return
         }
-        let body = web_state_json(cfg_path)
+        let body = web_state_json(cfg_path, auth_required)
         send_http(fd, http_response(200, "application/json", body, ""))
         return
     }
@@ -1999,7 +2000,7 @@ pub fn serve_web_client(fd: std.os.Fd, cfg_path: str, auth_required: bool, token
             send_http(fd, http_response(404, "application/json", "{\"error\":\"case not found\"}", ""))
             return
         }
-        let body = web_state_json(cfg_path)
+        let body = web_state_json(cfg_path, auth_required)
         send_http(fd, http_response(200, "application/json", body, ""))
         return
     }
@@ -2078,6 +2079,7 @@ pub fn web_dashboard_html() -> str {
 <meta charset='utf-8'>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <meta name='theme-color' content='#090909'>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 84'%3E%3Cpath d='M32 2C32 2 8 31 8 52a24 24 0 0 0 48 0C56 31 32 2 32 2Z' fill='%23dc1f3a'/%3E%3C/svg%3E">
 <title>Senthil</title>
 <style>
 __BS_FONTS__
@@ -2119,6 +2121,8 @@ button { font: inherit; }
 .tab:hover { color: var(--ink); }
 .tab.active { color: #fff; }
 .tab.active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--red); }
+.tab span { margin-left: 5px; color: var(--ink3); font-variant-numeric: tabular-nums; }
+.tab.active span { color: var(--red2); }
 .toolbar { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 12px 0 0; min-height: 30px; }
 .err { color: var(--red2); font-size: 11px; }
 .grid { display: grid; grid-template-columns: minmax(0, 1.48fr) minmax(340px, .86fr); gap: clamp(28px, 4vw, 56px); padding-top: 18px; align-items: start; }
@@ -2155,6 +2159,15 @@ tbody tr.sel td:first-child { padding-left: 10px; }
 .meta b { color: var(--ink2); font-weight: 400; }
 .detail .section-h { margin: 22px 0 10px; font-size: 11px; color: var(--ink2); }
 .detail ul { list-style: none; margin: 0; padding: 0; }
+.evidence { max-height: 330px; overflow-y: auto; padding-right: 8px; scrollbar-color: var(--rule2) transparent; scrollbar-width: thin; }
+.risk { display: flex; align-items: center; gap: 12px; margin: 16px 0 14px; }
+.risk .score { color: #f2f2f2; font-size: 12px; }
+.risk .track { width: 130px; height: 10px; }
+.risk .fill { height: 10px; }
+.risk .eyebrow { margin: 0; color: var(--red2); }
+.ref { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 2px; }
+.copy { border: 0; background: none; color: var(--ink3); padding: 0; cursor: pointer; font: 10px/1.4 var(--mono); text-decoration: underline; text-decoration-color: var(--rule2); text-underline-offset: 3px; }
+.copy:hover { color: var(--red2); }
 .detail li { position: relative; padding-left: 18px; color: #d2d0cc; font-size: 11.5px; line-height: 1.65; margin-bottom: 8px; word-break: break-word; }
 .detail li::before { content: ">"; position: absolute; left: 0; color: var(--red); font-weight: 700; }
 .detail li.step { counter-increment: step; }
@@ -2186,7 +2199,7 @@ tbody tr.sel td:first-child { padding-left: 10px; }
     </div>
     <div class='toplinks'>
       <button class='toplink' id='refresh'>refresh</button>
-      <button class='toplink' id='logout'>logout</button>
+      <button class='toplink' id='logout' style='display:none'>logout</button>
     </div>
   </header>
   <section class='hero'>
@@ -2204,10 +2217,10 @@ tbody tr.sel td:first-child { padding-left: 10px; }
   </section>
   <section class='workspace'>
     <div class='tabs' id='filters'>
-      <button class='tab active' data-f='open'>Open</button>
-      <button class='tab' data-f='all'>All</button>
-      <button class='tab' data-f='critical'>Critical</button>
-      <button class='tab' data-f='resolved'>Resolved</button>
+      <button class='tab active' data-f='open'>Open <span id='f-open'>0</span></button>
+      <button class='tab' data-f='all'>All <span id='f-all'>0</span></button>
+      <button class='tab' data-f='critical'>Critical <span id='f-critical'>0</span></button>
+      <button class='tab' data-f='resolved'>Resolved <span id='f-resolved'>0</span></button>
     </div>
     <div class='toolbar'><div class='err' id='err'></div></div>
     <div class='grid'>
@@ -2227,7 +2240,7 @@ const S = { cases: [], selected: null, filter: 'open' };
 const byId = id => document.getElementById(id);
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
 function count(fn) { return S.cases.filter(fn).length; }
-function fmtTime(v) { const n = Number(v); if (!isFinite(n) || n <= 0) return String(v || ''); const total = Math.floor(n / 1e9); if (total < 60) return total + 's uptime'; const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600), m = Math.floor((total % 3600) / 60), s = total % 60; return (d > 0 ? d + 'd ' : '') + h + 'h ' + m + 'm ' + s + 's uptime'; }
+function fmtTime(v) { const n = Number(v); if (!isFinite(n) || n <= 0) return String(v || ''); const total = Math.floor(n / 1e9); const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600), m = Math.floor((total % 3600) / 60), s = total % 60; if (d > 0) return 't+' + d + 'd ' + h + 'h'; if (h > 0) return 't+' + h + 'h ' + m + 'm'; if (m > 0) return 't+' + m + 'm ' + s + 's'; return 't+' + s + 's'; }
 function visible() {
   if (S.filter === 'all') return S.cases;
   if (S.filter === 'open') return S.cases.filter(c => c.status === 'open');
@@ -2240,6 +2253,10 @@ function renderStats() {
   byId('c-open').textContent = count(c => c.status === 'open');
   byId('c-critical').textContent = count(c => c.severity === 'critical');
   byId('c-high').textContent = count(c => c.severity === 'high');
+  byId('f-open').textContent = count(c => c.status === 'open');
+  byId('f-all').textContent = S.cases.length;
+  byId('f-critical').textContent = count(c => c.severity === 'critical');
+  byId('f-resolved').textContent = count(c => c.status === 'resolved');
 }
 function scoreCell(score) {
   const td = el('td'); const wrap = el('div', 'score');
@@ -2270,10 +2287,13 @@ function renderDetail() {
   d.appendChild(el('h2', '', c.title));
   const m1 = el('div', 'meta'); m1.appendChild(document.createTextNode('severity ')); m1.appendChild(el('b', '', c.severity)); m1.appendChild(document.createTextNode(' · verdict ')); m1.appendChild(el('b', '', c.verdict)); m1.appendChild(document.createTextNode(' · score ')); m1.appendChild(el('b', '', c.score)); d.appendChild(m1);
   d.appendChild(el('div', 'meta', 'status ' + c.status + ' · hits ' + c.count + ' · first ' + fmtTime(c.first_seen) + ' · last ' + fmtTime(c.last_seen)));
-  d.appendChild(el('div', 'meta', 'id ' + c.id));
+  const ref = el('div', 'ref'); const kp = String(c.key || '').split('|'); const refText = kp.length >= 3 ? (kp[1] + ' · ' + (kp[2] || 'no source')) : c.id;
+  ref.appendChild(el('span', 'meta', 'ref ' + refText));
+  const copy = el('button', 'copy', 'copy case id'); copy.addEventListener('click', () => { if (navigator.clipboard) navigator.clipboard.writeText(c.id); copy.textContent = 'copied'; }); ref.appendChild(copy); d.appendChild(ref);
+  const risk = el('div', 'risk'); risk.appendChild(el('span', 'eyebrow', 'score')); risk.appendChild(scoreCell(c.score).firstChild); d.appendChild(risk);
   if (c.summary && c.summary !== c.title) d.appendChild(el('div', 'meta', c.summary));
   d.appendChild(el('div', 'section-h', 'Evidence'));
-  const ev = el('ul'); const evs = c.evidence || [];
+  const ev = el('ul', 'evidence'); const evs = c.evidence || [];
   if (evs.length === 0) ev.appendChild(el('li', '', 'No evidence recorded.')); else for (const x of evs) ev.appendChild(el('li', '', x));
   d.appendChild(ev);
   d.appendChild(el('div', 'section-h', 'Next steps'));
@@ -2303,6 +2323,7 @@ async function load() {
     if (!r.ok) throw new Error('request failed');
     const d = await r.json();
     S.cases = d.cases || [];
+    byId('logout').style.display = d.auth ? '' : 'none';
     byId('host').textContent = d.host || 'unknown host';
     byId('updated').textContent = 'updated ' + new Date().toLocaleTimeString();
     if (!S.selected) { const first = visible()[0] || S.cases[0]; if (first) S.selected = first.id; }
@@ -2329,6 +2350,7 @@ pub fn web_login_html() -> str {
 <meta charset='utf-8'>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
 <meta name='theme-color' content='#090909'>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 84'%3E%3Cpath d='M32 2C32 2 8 31 8 52a24 24 0 0 0 48 0C56 31 32 2 32 2Z' fill='%23dc1f3a'/%3E%3C/svg%3E">
 <title>Senthil / access</title>
 <style>
 __BS_FONTS__
