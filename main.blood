@@ -942,3 +942,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.
     let _ = try { print_usage()? } catch { _ => () }
     1
 }
+
+test "parses ssh failed password" {
+    let ev = parse_sshd_line("Dec 27 21:55:01 server sshd[1001]: Failed password for root from 203.0.113.10 port 4242 ssh2", "host1", "auth")
+    assert ev.is_some()
+}
+
+test "severity and verdict" {
+    assert severity_name(95) == "critical"
+    assert verdict_for(70) == "likely_attack"
+    assert severity_rank("high") > severity_rank("low")
+}
