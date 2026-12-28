@@ -58,10 +58,31 @@ pub fn is_probe_path(path: str) -> bool {
     is_secret_file(p) || p.contains("/wp-login") || p.contains("/wp-admin") || p.contains("/xmlrpc.php") || p.starts_with("/phpmyadmin") || p.starts_with("/pma") || p.starts_with("/actuator") || p.starts_with("/cgi-bin") || p.starts_with("/vendor/phpunit") || p.starts_with("/server-status") || p.starts_with("/boaform") || p.starts_with("/hnap1") || p.starts_with("/owa/")
 }
 
+pub fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) } else if b >= 65 && b <= 70 { .Some(b - 55) } else if b >= 97 && b <= 102 { .Some(b - 87) } else { .None }
+}
+
+/// Undoes `%XX` and `+`, once.
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i = i + 1
+        if b == 37 && i + 1 < s.len() {
+            if hex_digit(s.byte(i)) is .Some(hi) { if hex_digit(s.byte(i + 1)) is .Some(lo) { b = hi * 16 + lo; i = i + 2 } }
+        } else if b == 43 { b = 32 }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decoded twice, because proxies re-encode addresses in their logs and attackers encode twice.
 pub fn is_injection(uri: str) -> bool {
-    let u = ascii_lower(uri)
-    for n in ["union+select", "union%20select", "%27%20or%20", "'+or+", "<script", "%3cscript", "../..", "..%2f..", "%2e%2e%2f", "etc/passwd", "etc%2fpasswd", "sleep(", "%00", "$${jndi", "%24%7bjndi", "php://", "base64_decode", ";wget", "%3bwget"] { if u.contains(n) { return true } }
-    false
+    let once = url_decode(clip(uri, 4000))
+    let u = ascii_lower("${once} ${url_decode(once)}")
+    for n in ["union select", "union all select", "' or ", "'or'", "<script", "../..", "etc/passwd", "sleep(", "$${jndi", "php://", "base64_decode", ";wget", "; wget"] { if u.contains(n) { return true } }
+    uri.contains("%00")
 }
 
 pub fn is_trap(cfg: Config, host: str, path: str) -> bool {
@@ -98,6 +119,8 @@ pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<
     let ip = safe_token(if req.client_ip.is_empty() { req.remote_ip.clone() } else { req.client_ip.clone() }, 64)
     let path = clip(one_line(path_only(req.uri)), 160)
     let who = classify_ua(first_header(req.headers, "user-agent"))
+    // Our own uptime checks are not visitors. Anything suspicious under that name still counts.
+    if (who.1 == "Periods" || who.1 == "Supper") && !is_trap(cfg, host, path) && !is_secret_file(path) && !is_probe_path(path) && !is_injection(req.uri) { return .None }
     let agg = t.today.hosts.lookup(host) ?? HostDay {}
     agg.hits = agg.hits + 1
     agg.bytes = agg.bytes + p.size
@@ -314,6 +337,10 @@ test "traffic lines are counted and flagged" {
         assert a.red_flags == 2
         assert classify_ua("Mozilla/5.0 (compatible; Googlebot/2.1)").0 == 1
         assert is_injection("/search?q=1%20union%20select%20x")
+        for bad in ["/x?q=1%27+OR+1%3D1", "/x?f=..%2F..%2Fetc", "/x?a=%253Cscript%253E", "/x?a=%24%7Bjndi:ldap"] { assert is_injection(bad) }
+        for fine in ["/search?q=credit+union+selection", "/a%20b?x=100%", "/p?name=o%27orly"] { assert !is_injection(fine) }
+        assert traffic_line(cfg, mut t, go.replace("Mozilla Firefox", "Periods/1.0").replace("URI", "/"), 0).is_none()
+        assert (t.today.hosts.lookup("a.example") ?? HostDay {}).hits == 3
         assert !is_probe_path("/index.html")
     }
 }
