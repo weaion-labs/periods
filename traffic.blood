@@ -81,7 +81,7 @@ pub fn url_decode(s: str) -> str {
 pub fn is_injection(uri: str) -> bool {
     let once = url_decode(clip(uri, 4000))
     let u = ascii_lower("${once} ${url_decode(once)}")
-    for n in ["union select", "union all select", "' or ", "'or'", "<script", "../..", "etc/passwd", "sleep(", "$${jndi", "php://", "base64_decode", ";wget", "; wget"] { if u.contains(n) { return true } }
+    for n in ["union select ", "union all select ", "' or ", "'or'", "<script", "../..", "etc/passwd", "sleep(", "$${jndi", "php://", "base64_decode", ";wget", "; wget"] { if u.contains(n) { return true } }
     uri.contains("%00")
 }
 
