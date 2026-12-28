@@ -359,13 +359,14 @@ pub fn starter_monitors() -> str {
     "server:\n  title: Periods\n  subtitle: Uptime, traffic and security\n  metrics: true\n  public_status: false\nstorage:\n  retention_days: 90\nmonitors:\n  - name: Example\n    group: Core\n    type: http\n    url: https://example.com\n    interval: 1m\n    conditions:\n      - '[STATUS] == 200'\n"
 }
 
+/// MALLOC_ARENA_MAX: otherwise every thread keeps its own few megabytes of freed memory.
 pub fn unit_text(mode: str, bin: str, cfg_abs: str, state_abs: str, kind: str) -> str {
     let s = "[Unit]\nDescription=Periods ${kind}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUMask=0077\n"
     if mode == "system" { s.push("User=periods\nGroup=periods\nSupplementaryGroups=systemd-journal\n") }
     let base = std.path.parent(cfg_abs) ?? "."
     let run = if kind == "honey" { "honey --config ${cfg_abs}" } else if kind == "web" { "web --config ${cfg_abs} --bind 127.0.0.1:8787 --auth password" } else { "run-loop --config ${cfg_abs}" }
     if kind == "web" { s.push("EnvironmentFile=${base}/web.env\n") }
-    s.push("ExecStart=${bin} ${run}\nRestart=always\nRestartSec=5\nNoNewPrivileges=yes\nMemoryMax=${if kind == "honey" { "128M" } else { "400M" }}\n")
+    s.push("ExecStart=${bin} ${run}\nRestart=always\nRestartSec=5\nNoNewPrivileges=yes\nEnvironment=MALLOC_ARENA_MAX=2\nMemoryMax=${if kind == "honey" { "128M" } else { "400M" }}\n")
     if mode == "system" { s.push("PrivateTmp=yes\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths=${state_abs} ${base}\n") }
     s.push("\n[Install]\nWantedBy=${if mode == "system" { "multi-user.target" } else { "default.target" }}\n")
     s

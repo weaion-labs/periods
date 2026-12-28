@@ -5,6 +5,7 @@ namespace periods
 
 pub const MAX_HEAD: u64 = 16384
 pub const MAX_STREAMS: u64 = 16
+// Most only wait. They keep the dashboard answering while many slow visitors hold a connection.
 pub const WORKERS: u64 = 40
 pub const COOKIE: str = "periods_session"
 
