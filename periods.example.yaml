@@ -32,6 +32,12 @@ analytics:
   enabled: false
   log_path: /var/log/caddy/periods-access.json
 
+# Alerts when the server itself changes. Kinds you can skip: keys, accounts, ports, jobs, services,
+# settings.
+watch:
+  enabled: true
+  skip: []
+
 traps:
   enabled: true
   paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]

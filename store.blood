@@ -418,7 +418,7 @@ pub fn prune_log(path: str, cutoff_day: str) needs { std.sys.Fs } {
 pub fn prune_store(root: str, now: i64) needs { std.sys.Fs } {
     let cutoff = iso_ms(now - DAY_NS * RETENTION_DAYS.to_i64())[0..10].clone()
     // Live event logs are read by position, so only their rotated copies are rewritten.
-    for name in ["alerts.jsonl", "alerts.jsonl.1", "alerts-log.jsonl", "alerts-log.jsonl.1", "honey-events.jsonl.1", "webtrap-events.jsonl.1", "canary-events.jsonl.1"] { prune_log("${root}/${name}", cutoff) }
+    for name in ["alerts.jsonl", "alerts.jsonl.1", "alerts-log.jsonl", "alerts-log.jsonl.1", "honey-events.jsonl.1", "webtrap-events.jsonl.1", "canary-events.jsonl.1", "baits.jsonl", "baits.jsonl.1", "bait-events.jsonl.1"] { prune_log("${root}/${name}", cutoff) }
     // Leftover option files from a killed process.
     for dir in ["${root}/tmp", "${root}/monitor/tmp"] {
         let left = try { std.sys.Fs.list(dir)? } catch { _ => [] }

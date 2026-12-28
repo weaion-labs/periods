@@ -283,6 +283,7 @@ pub fn route(h: view Hub, r: Req) -> Resp needs { Io, std.os.Libc } {
     if !host_ok(h, r) { return err_json(403, "unknown host") }
     let p = r.path.clone()
     if !p.starts_with("/api/") {
+        if h.cfg.traps.enabled && p.starts_with(BAIT_ROOT) && !p.starts_with(LURE_PATH) { return bait_place(r, spot_bait(h, r)) }
         if h.cfg.traps.enabled && (p.starts_with(LURE_PATH) || h.cfg.traps.paths.contains(p)) { return decoy(h, r) }
         if r.method != "GET" && r.method != "HEAD" { return err_json(405, "method not allowed") }
         if p == "/robots.txt" { return Resp { ctype: "text/plain; charset=utf-8", text: "User-agent: *\nDisallow: ${LURE_PATH}\nDisallow: /\n" } }
@@ -329,7 +330,8 @@ pub fn auth_route(h: view Hub, r: Req, what: str) -> Resp needs { Io } {
         if given.is_empty() { given = body_field(r, "token").trim() }
         let code = try_password(h, r.ip, given)
         if code == 429 { let e = err_json(429, "too many tries; wait ten minutes"); e.extra = "Retry-After: 600\r\n"; return e }
-        if code != 200 { return err_json(401, "wrong password") }
+        // The fake admin password, tried on the real login.
+        if code != 200 { let _ = h.cfg.traps.enabled && spot_bait(h, r); return err_json(401, "wrong password") }
         let token = rand_hex(32)
         let k = session_key(h, token)
         let end = now + h.ttl
@@ -646,7 +648,7 @@ pub fn decoy(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock } {
     }
     let p = ascii_lower(r.path)
     let html = "text/html; charset=utf-8"
-    if p.contains(".env") { return Resp { ctype: "text/plain; charset=utf-8", text: "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-portal-2024\nMAIL_MAILER=smtp\n" } }
+    if p.contains(".env") { return Resp { ctype: "text/plain; charset=utf-8", text: give_bait(h, r) } }
     if p.contains("/.git") { return Resp { ctype: "text/plain; charset=utf-8", text: "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n" } }
     if p.starts_with(LURE_PATH) {
         let n = text_hash(p)
@@ -780,7 +782,7 @@ pub fn cmd_web(cfg: Config, bind0: str, auth: str) -> u8 needs { App } {
     defer std.sys.Net.close_quiet(move listener)
     let e = Engine { started: iso_ms(now_ns()) }
     e.sessions = try { std.json.decode<Map<str, u64>>(read_or("${root}/sessions.json", "{}"))? } catch { _ => Map.new() }
-    let hub = Hub { cfg: cfg.clone(), root: root.clone(), password: password, web_dir: pick_web_dir(cfg), bind: bind.clone(), ttl: ttl, m: std.sync.Mutex.new(e) }
+    let hub = Hub { cfg: cfg.clone(), root: root.clone(), password: password, web_dir: pick_web_dir(cfg), bind: bind.clone(), ttl: ttl, bait: bait_secret(cfg), m: std.sync.Mutex.new(e) }
     let last: Map<str, u64> = Map.new()
     for m in p.fleet.monitors { if rfc_ns(load_view(root, m.id).meta.ts) is .Some(ns) { last.insert(m.id.clone(), (ns / 1000000).to_u64()) } }
     install(hub, p.fleet, last)

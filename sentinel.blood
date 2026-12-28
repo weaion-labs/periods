@@ -135,6 +135,7 @@ pub fn parse_line(parser: str, line: str) -> Option<Event> {
     if parser == "webtrap" {
         return .Some(Event { kind: "trap", ip: kv(t, "ip="), text: "${kv(t, "host=")}${kv(t, "path=")} ua ${kv(t, "ua=")}" })
     }
+    if parser == "bait" { return .Some(Event { kind: "bait", ip: kv(t, "ip="), text: bait_text(t) }) }
     parse_sshd(t)
 }
 
@@ -143,8 +144,13 @@ pub fn parse_line(parser: str, line: str) -> Option<Event> {
 pub fn rule_for(kind: str) -> Option<Rule> {
     if kind == "ssh_after_fails" { return .Some(Rule { id: "SSH_SUCCESS_AFTER_FAILURES", severity: "critical", score: 95, title: "SSH login after repeated failures" }) }
     if kind == "ssh_new_ip" { return .Some(Rule { id: "SSH_NEW_LOGIN_IP", severity: "high", score: 80, title: "SSH login from a new IP" }) }
-    if kind == "honey" { return .Some(Rule { id: "HONEYPORT_HIT", severity: "medium", score: 45, title: "Fake SSH port touched" }) }
-    if kind == "trap" { return .Some(Rule { id: "WEB_TRAP_HIT", severity: "medium", score: 55, title: "Web trap touched" }) }
+    if kind == "bait" { return .Some(Rule { id: "FAKE_KEY_USED", severity: "high", score: 85, title: "Someone used a stolen fake key" }) }
+    if kind == "new_keys" { return .Some(Rule { id: "NEW_SSH_KEY", severity: "critical", score: 95, title: "New SSH key on the server" }) }
+    if kind == "new_accounts" { return .Some(Rule { id: "NEW_ACCOUNT", severity: "critical", score: 95, title: "Account or sudo rights changed" }) }
+    if kind == "new_ports" { return .Some(Rule { id: "NEW_PORT", severity: "high", score: 80, title: "New open port" }) }
+    if kind == "new_jobs" { return .Some(Rule { id: "NEW_JOB", severity: "high", score: 80, title: "Scheduled job added or changed" }) }
+    if kind == "new_services" { return .Some(Rule { id: "NEW_SERVICE", severity: "high", score: 80, title: "Service added or changed" }) }
+    if kind == "new_settings" { return .Some(Rule { id: "LOGIN_SETTINGS", severity: "high", score: 85, title: "Login settings changed" }) }
     if kind == "exposed" { return .Some(Rule { id: "WEB_SENSITIVE_EXPOSED", severity: "critical", score: 95, title: "A secret file is readable on the web" }) }
     if kind == "canary_missing" { return .Some(Rule { id: "CANARY_MISSING", severity: "critical", score: 100, title: "Canary file is missing" }) }
     if kind == "canary_touched" { return .Some(Rule { id: "CANARY_TOUCHED", severity: "critical", score: 100, title: "Canary file was changed" }) }
@@ -157,7 +163,8 @@ pub fn next_steps(rule: str) -> Vec<str> {
     if rule == "SSH_SUCCESS_AFTER_FAILURES" { return ["Check that this was you mistyping a password.", "If not, treat the account as taken over: new password, check authorized_keys and sudo use."] }
     if rule == "WEB_SENSITIVE_EXPOSED" { return ["Open the path yourself and stop the site from serving it.", "Change every secret that was in the file."] }
     if rule == "CANARY_TOUCHED" || rule == "CANARY_MISSING" { return ["Nobody should touch this file. Check recent logins and running processes."] }
-    if rule == "HONEYPORT_HIT" || rule == "WEB_TRAP_HIT" { return ["A bot fell for a decoy. Nothing to fix."] }
+    if rule == "FAKE_KEY_USED" { return ["Nothing was lost, the key is fake.", "Someone is really trying to get in, so check that the recent SSH logins are yours."] }
+    if rule.starts_with("NEW_") || rule == "LOGIN_SETTINGS" { return ["If you or an update did this, resolve it.", "If not, someone may be on the server: undo the change, then check the SSH logins and keys."] }
     ["Check that this was expected."]
 }
 
@@ -194,8 +201,9 @@ pub fn apply_event(mut st: State, mut cur: Cursor, cfg: Config, ev: Event, now: 
         }
         return .None
     }
-    if kind == "honey" { st.days[d].honey = st.days[d].honey + 1 }
-    if kind == "trap" { st.days[d].traps = st.days[d].traps + 1 }
+    // Bots fall for decoys all day. That is a number, not a case.
+    if kind == "honey" { st.days[d].honey = st.days[d].honey + 1; return .None }
+    if kind == "trap" { st.days[d].traps = st.days[d].traps + 1; return .None }
     if kind == "ssh_ok" {
         let fresh = !ip.is_empty() && !st.login_ips.contains(ip)
         if fresh { st.login_ips.push(ip.clone()); st.login_ips = drop_front(st.login_ips, 500) }
@@ -489,6 +497,7 @@ pub fn cmd_run_loop(cfg0: Config, path: str, iterations: u64) -> u8 needs { App 
     let cur = try { std.json.decode<Cursor>(if saved.is_empty() { "{}" } else { saved.clone() })? } catch { _ => Cursor {} }
     if saved.is_empty() { cur.offsets = load_state(cfg).offset_by_source.clone() }
     let tr = traffic_open(cfg)
+    let watch = watch_open(cfg)
     let stamp = file_stamp(path)
     let tick: u64 = 0
     let beat: u64 = 0
@@ -508,13 +517,15 @@ pub fn cmd_run_loop(cfg0: Config, path: str, iterations: u64) -> u8 needs { App 
         for s in cfg.sources {
             if s.kind == "command" { read_command(mut cur, mut errs, s, now, mut events) } else { read_log(mut cur, mut errs, s.name, s.path, s.parser, true, mut events) }
         }
-        for f in [("honey", "honey-events.jsonl", "honeyport"), ("webtrap", "webtrap-events.jsonl", "webtrap")] {
+        for f in [("honey", "honey-events.jsonl", "honeyport"), ("webtrap", "webtrap-events.jsonl", "webtrap"), ("bait", "bait-events.jsonl", "bait")] {
             let p = "${cfg.state_dir}/${f.1}"
             if file_there(p) { read_log(mut cur, mut errs, f.0, p, f.2, false, mut events) }
         }
         check_canaries(cfg, mut cur, mut events)
         traffic_tick(cfg, mut tr, mut cur, mut errs, mut events, now)
+        watch_tick(cfg, mut watch, mut events, now)
         run_events(cfg, mut cur, events, now)
+        watch_save(cfg, mut watch)
         trim_cursor(mut cur, now, cfg.alerts.dedup_window_seconds)
         let next = std.json.encode(cur)
         if next != saved { let _ = save_json(cur_path, next); saved = next }
@@ -676,11 +687,15 @@ test "only logins that matter raise alerts" {
     let b = apply_event(mut st, mut cur, cfg, Event { kind: "ssh_ok", ip: "2.2.2.2", user: "x" }, 2000000011) ?? { assert false; return }
     assert b.severity == "high"
     assert apply_event(mut st, mut cur, cfg, Event { kind: "ssh_ok", ip: "2.2.2.2", user: "x" }, 2000000012).is_none()
-    // Repeated decoy hits stay medium, so they never reach a phone channel set to "high".
+    // Decoy hits are only counted, however many there are.
     i = 0
-    while i < 30 { if apply_event(mut st, mut cur, cfg, Event { kind: "honey", ip: "3.3.3.3" }, 2000000020 + i) is .Some(h) { assert h.severity == "medium" }; i = i + 1 }
-    assert st.cases.len() == 3
-    assert st.cases[2].count == 30
+    while i < 30 { assert apply_event(mut st, mut cur, cfg, Event { kind: "honey", ip: "3.3.3.3" }, 2000000020 + i).is_none(); i = i + 1 }
+    assert st.cases.len() == 2
+    assert st.days[0].honey == 30
+    let k = apply_event(mut st, mut cur, cfg, Event { kind: "new_keys", text: "sam (x)" }, 2000000100) ?? { assert false; return }
+    assert k.severity == "critical"
+    let f = apply_event(mut st, mut cur, cfg, Event { kind: "bait", ip: "3.3.3.3", text: "x" }, 2000000101) ?? { assert false; return }
+    assert f.severity == "high"
 }
 
 test "old and extra cases are pruned" {

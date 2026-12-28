@@ -11,11 +11,14 @@ pub struct Engine {
     writes: Map<str, Vec<u64>> = Map.new(),
     sessions: Map<str, u64> = Map.new(),
     streams: u64 = 0,
+    /// Fake keys handed out since the start, and how often each was tried.
+    baits: Map<str, u64> = Map.new(),
+    bait_uses: Map<str, Vec<u64>> = Map.new(),
     started: str = "",
 }
 
 /// `password` is empty when the dashboard has no login (loopback only).
-pub linear struct Hub { cfg: Config, root: str, password: str, web_dir: str, bind: str, ttl: u64, m: std.sync.Mutex<Engine> }
+pub linear struct Hub { cfg: Config, root: str, password: str, web_dir: str, bind: str, ttl: u64, bait: str, m: std.sync.Mutex<Engine> }
 
 pub struct Job { m: Monitor, f: Fleet }
 
@@ -140,6 +143,7 @@ pub fn keep_recent(m: Map<str, Vec<u64>>, now: u64) -> Map<str, Vec<u64>> {
 pub fn sweep(mut e: Engine, now: u64) {
     e.logins = keep_recent(e.logins, now)
     e.writes = keep_recent(e.writes, now)
+    e.bait_uses = keep_recent(e.bait_uses, now)
     let live: Map<str, u64> = Map.new()
     for k in e.sessions.keys() { let t = e.sessions.lookup(k) ?? 0; if t > now { live.insert(k.clone(), t) } }
     e.sessions = live
@@ -371,6 +375,8 @@ pub struct SecurityView {
     honeyports: Vec<HoneyCfg> = [],
     trap_paths: Vec<str> = [],
     canaries: u64 = 0,
+    baits: u64 = 0,
+    watch: Vec<Count> = [],
 }
 
 pub fn day_back(now: u64, n: i64) -> str { iso_ms((now.to_i64() - n * 86400) * 1000000000)[0..10].clone() }
@@ -391,5 +397,8 @@ pub fn security_view(cfg: Config, now: u64) -> SecurityView needs { std.sys.Fs }
     while i > 0 && v.logins.len() < 50 { i = i - 1; v.logins.push(st.logins[i].clone()) }
     let cs = try { std.json.decode<CanaryState>(read_or("${cfg.state_dir}/canaries.json", "{}"))? } catch { _ => CanaryState {} }
     v.canaries = cs.items.len()
+    v.baits = read_or("${cfg.state_dir}/baits.jsonl", "").lines().len()
+    let known = if cfg.watch.enabled { load_known(cfg) } else { Map.new() }
+    for k in WATCH_KINDS { if known.lookup(k.0) is .Some(m) { v.watch.push(Count { name: k.1.clone(), hits: m.len() }) } }
     v
 }

@@ -61,6 +61,7 @@ pub struct Config {
     policy: PolicyCfg = PolicyCfg {},
     analytics: AnalyticsCfg = AnalyticsCfg {},
     traps: TrapCfg = TrapCfg {},
+    watch: WatchCfg = WatchCfg {},
 }
 
 // ---------- text helpers ----------
@@ -351,7 +352,7 @@ pub fn cmd_purge_resolved(cfg: Config) -> u8 needs { Io } {
 // ---------- install helpers ----------
 
 pub fn starter_config(host: str) -> str {
-    "name: periods\nhost: ${yq(host)}\npoll_seconds: 5\nstate_dir: ./var\n\n# Security logs. This file is never editable from the dashboard, because sources and exec\n# channels run commands.\nsources:\n  - name: ssh\n    kind: command\n    command: journalctl -u ssh -u sshd --since '2 minutes ago' --no-pager\n    parser: sshd\n\nalerts:\n  dedup_window_seconds: 300\n  channels:\n    - name: local-file\n      kind: file\n      min_severity: info\n    # Sends security alerts through the providers set up in the dashboard.\n    - name: dashboard-providers\n      kind: providers\n      min_severity: high\n      rate_limit_per_hour: 30\n\nhoneyports: []\npolicy:\n  allow_ips: [127.0.0.1, '::1']\n\n# Caddy JSON access log, for per-site traffic.\nanalytics:\n  enabled: false\n  log_path: /var/log/caddy/periods-access.json\n\ntraps:\n  enabled: true\n  paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]\n  hosts: []\n"
+    "name: periods\nhost: ${yq(host)}\npoll_seconds: 5\nstate_dir: ./var\n\n# Security logs. This file is never editable from the dashboard, because sources and exec\n# channels run commands.\nsources:\n  - name: ssh\n    kind: command\n    command: journalctl -u ssh -u sshd --since '2 minutes ago' --no-pager\n    parser: sshd\n\nalerts:\n  dedup_window_seconds: 300\n  channels:\n    - name: local-file\n      kind: file\n      min_severity: info\n    # Sends security alerts through the providers set up in the dashboard.\n    - name: dashboard-providers\n      kind: providers\n      min_severity: high\n      rate_limit_per_hour: 30\n\nhoneyports: []\npolicy:\n  allow_ips: [127.0.0.1, '::1']\n\n# Caddy JSON access log, for per-site traffic.\nanalytics:\n  enabled: false\n  log_path: /var/log/caddy/periods-access.json\n\n# Alerts when the server itself changes. Kinds you can skip: keys, accounts, ports, jobs, services,\n# settings.\nwatch:\n  enabled: true\n  skip: []\n\ntraps:\n  enabled: true\n  paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]\n  hosts: []\n"
 }
 
 pub fn starter_monitors() -> str {

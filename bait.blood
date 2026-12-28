@@ -1,0 +1,123 @@
+namespace periods
+
+// Fake keys that report back. Every visitor of the fake `.env` gets different ones, so when a key
+// is used we know which visit it came from. The keys open nothing.
+
+/// Everything under this path on a trap site is fake.
+pub const BAIT_ROOT: str = "/internal/"
+pub const BAIT_LOGIN: str = "/internal/login"
+pub const BAIT_AI: str = "/internal/ai/v1"
+
+@derive(std.Json)
+pub struct BaitRec { token: str = "", time: str = "", ip: str = "", host: str = "", path: str = "", agent: str = "" }
+
+pub fn bait_secret(cfg: Config) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let f = "${cfg.state_dir}/bait.secret"
+    let s = read_or(f, "").trim()
+    if s.len() >= 32 { return s }
+    let n = rand_hex(32)
+    let _ = try { ensure_dir(cfg.state_dir)? } catch { _ => () }
+    let _ = save_json(f, n)
+    n
+}
+
+pub fn bait_check(secret: str, part: str) -> str { text_hash("${secret}|check|${part}")[0..8].clone() }
+
+/// The same visitor gets the same key all day, as a real file would give. The second half proves
+/// that we made it, so made-up keys cost nothing to reject.
+pub fn bait_token(secret: str, ip: str, host: str, day: str) -> str {
+    let part = text_hash("${secret}|visit|${ip}|${host}|${day}")[0..8].clone()
+    "${part}${bait_check(secret, part)}"
+}
+
+/// The first of our keys in a piece of text, or "". Keys always follow a dash.
+pub fn find_bait(secret: str, text: str) -> str {
+    let t = if text.len() > 16384 { text[0..16384].clone() } else { text.clone() }
+    let i: u64 = 1
+    while i + 16 <= t.len() {
+        if t.byte(i - 1) == 45 {
+            let n: u64 = 0
+            while n < 16 && hex_digit(t.byte(i + n)).is_some() { n = n + 1 }
+            if n == 16 && bait_check(secret, t[i..(i + 8)].clone()) == t[(i + 8)..(i + 16)] { return t[i..(i + 16)].clone() }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn bait_env(host: str, token: str) -> str {
+    "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL=https://${host}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-${token[4..12]}\n\nADMIN_URL=https://${host}${BAIT_LOGIN}\nADMIN_USER=portal-admin\nADMIN_PASSWORD=Pt-${token}\n\nAI_BASE_URL=https://${host}${BAIT_AI}\nAI_API_KEY=sk-int-${token}\n\nMAIL_MAILER=smtp\n"
+}
+
+/// Hands out a fake `.env` and notes who took it.
+pub fn give_bait(h: view Hub, r: Req) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let host = safe_token(target_host(r.head("host")), 100)
+    let stamp = iso_ms(now_ns())
+    let t = bait_token(h.bait, r.ip, host, stamp[0..10])
+    let first = h.m.with { mut e =>
+        if e.baits.contains(t) { false } else {
+            if e.baits.len() >= 5000 { e.baits = Map.new() }
+            e.baits.insert(t.clone(), 1)
+            true
+        }
+    }
+    if first { append_log("${h.cfg.state_dir}/baits.jsonl", "${std.json.encode(BaitRec { token: t.clone(), time: stamp, ip: safe_token(r.ip, 64), host: host.clone(), path: safe_token(r.path, 120), agent: classify_ua(r.head("user-agent")).1 })}\n") }
+    bait_env(host, t)
+}
+
+pub fn bait_taker(cfg: Config, token: str) -> BaitRec needs { std.sys.Fs } {
+    for f in ["baits.jsonl", "baits.jsonl.1"] {
+        for line in read_or("${cfg.state_dir}/${f}", "").lines() {
+            if find_opt(line, token).is_some() { return try { std.json.decode<BaitRec>(line)? } catch { _ => BaitRec {} } }
+        }
+    }
+    BaitRec {}
+}
+
+/// Writes down that one of our fake keys was tried. The request itself is not kept.
+pub fn spot_bait(h: view Hub, r: Req) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let t = find_bait(h.bait, "${r.head("authorization")}\n${r.head("x-api-key")}\n${r.query}\n${r.body}")
+    if t.is_empty() { return false }
+    let now = now_seconds()
+    // Three notes in ten minutes per key are plenty, and keep a loop from filling the disk.
+    let fresh = h.m.with { mut e => allow(mut e.bait_uses, t, now, 600, 3) }
+    if !fresh { return true }
+    let b = bait_taker(h.cfg, t)
+    append_log("${h.cfg.state_dir}/bait-events.jsonl", "bait ip=${safe_token(r.ip, 64)} at=${safe_token(target_host(r.head("host")), 100)}${safe_token(r.path, 80)} taker=${if b.ip.is_empty() { "unknown" } else { safe_token(b.ip, 64) }} taken=${safe_token(b.time, 40)} from=${safe_token(b.host, 100)}${safe_token(b.path, 120)} ts=${now}\n")
+    true
+}
+
+pub fn bait_text(line: str) -> str {
+    let who = kv(line, "taker=")
+    let at = kv(line, "taken=")
+    let day = if at.len() >= 16 { at[0..16].clone().replace("T", " ") } else { "" }
+    "Used at ${kv(line, "at=")}. Taken from ${kv(line, "from=")} by ${if who == kv(line, "ip=") { "the same address" } else { who }}${if day.is_empty() { "" } else { " on ${day} UTC" }}."
+}
+
+/// The fake places the keys lead to.
+pub fn bait_place(r: Req, ours: bool) -> Resp {
+    if r.path.starts_with("/internal/ai") {
+        if !ours { return Resp { code: 401, text: "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}" } }
+        if r.path == "${BAIT_AI}/models" { return Resp { text: "{\"object\":\"list\",\"data\":[{\"id\":\"portal-large\",\"object\":\"model\",\"owned_by\":\"portal\"},{\"id\":\"portal-small\",\"object\":\"model\",\"owned_by\":\"portal\"}]}" } }
+        return Resp { code: 429, text: "{\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}" }
+    }
+    let note = if r.method != "POST" { "" } else if ours { "<p>Your account needs a new password. Contact IT.</p>" } else { "<p>Wrong user or password.</p>" }
+    Resp { ctype: "text/html; charset=utf-8", text: "<!doctype html><html><head><title>Portal admin</title><meta name=\"robots\" content=\"noindex\"></head><body><h1>Portal admin</h1>${note}<form method=\"post\" action=\"${BAIT_LOGIN}\"><label>User <input name=\"user\"></label><label>Password <input type=\"password\" name=\"password\"></label><button>Sign in</button></form></body></html>" }
+}
+
+test "fake keys are different, provable and traceable" {
+    let a = bait_token("s3cret", "1.1.1.1", "x.example", "2033-05-18")
+    assert a.len() == 16
+    assert a == bait_token("s3cret", "1.1.1.1", "x.example", "2033-05-18")
+    assert a != bait_token("s3cret", "1.1.1.2", "x.example", "2033-05-18")
+    let env = bait_env("x.example", a)
+    assert find_bait("s3cret", env) == a
+    assert find_bait("other", env).is_empty()
+    assert find_bait("s3cret", "user=portal-admin&password=Pt-${a}") == a
+    assert find_bait("s3cret", "Bearer sk-int-${a}") == a
+    assert find_bait("s3cret", "Bearer sk-int-0123456789abcdef").is_empty()
+    assert find_bait("s3cret", "-").is_empty()
+    let e = parse_line("bait", "bait ip=2.2.2.2 at=x.example/internal/login taker=1.1.1.1 taken=2033-05-18T03:33:20Z from=x.example/.env ts=2000000000") ?? { assert false; return }
+    assert e.ip == "2.2.2.2" && e.kind == "bait"
+    assert e.text == "Used at x.example/internal/login. Taken from x.example/.env by 1.1.1.1 on 2033-05-18 03:33 UTC."
+}

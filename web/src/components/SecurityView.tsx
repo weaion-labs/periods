@@ -126,7 +126,7 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
           </Head>
           {list.length === 0 ? (
             <p className="px-5 py-10 text-center text-[13px] text-[var(--ink-3)]">
-              {tab === 'open' ? 'No open cases. SSH bots are only counted, they never open one.' : 'Nothing resolved yet.'}
+              {tab === 'open' ? 'No open cases. SSH bots and trap hits are only counted, they never open one.' : 'Nothing resolved yet.'}
             </p>
           ) : (
             <div className="divide-y divide-[var(--rule-soft)]">
@@ -170,11 +170,24 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
             )}
           </section>
 
+          {data.watch.length > 0 && (
+            <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Server watch">
+              <Head title="Server watch" />
+              <div className="px-5 py-4 space-y-2.5 text-[12.5px]">
+                {data.watch.map((w) => (
+                  <Fact key={w.name} label={w.name} value={String(w.hits)} />
+                ))}
+                <p className="text-[12px] text-[var(--ink-3)] pt-1">You get an alert when something new shows up here.</p>
+              </div>
+            </section>
+          )}
+
           <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Traps">
             <Head title="Traps" />
             <div className="px-5 py-4 space-y-2.5 text-[12.5px]">
               <Fact label="Fake SSH ports" value={data.honeyports.map((h) => h.port).join(', ') || 'none'} />
               <Fact label="Fake pages" value={data.trap_paths.join('  ') || 'none'} />
+              <Fact label="Fake keys taken" value={data.baits ? formatCount(data.baits) : 'none yet'} />
               <Fact label="Tripwire files" value={data.canaries ? String(data.canaries) : 'none'} />
             </div>
           </section>

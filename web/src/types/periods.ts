@@ -363,6 +363,8 @@ export interface SecurityView {
   honeyports: Array<{ name: string; port: number }>
   trap_paths: string[]
   canaries: number
+  baits: number
+  watch: Array<{ name: string; hits: number }>
 }
 
 export interface SiteTraffic extends SiteCounts {

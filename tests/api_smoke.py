@@ -70,6 +70,18 @@ ok("rss", call("GET", "/api/v1/feed.rss", cookie=C)[1].startswith("<?xml"))
 s, d, _ = call("GET", "/api/v1/ready")
 ok("ready needs no login", s in (200, 503) and set(d) <= {"status", "error"}, f"{s} {d}")
 
+# fake keys
+env = call("GET", "/.env", raw=True)[1].decode()
+key = env.split("AI_API_KEY=")[1].split()[0]
+pw = env.split("ADMIN_PASSWORD=")[1].split()[0]
+ok("fake env stays the same for one visitor", call("GET", "/.env", raw=True)[1].decode() == env)
+ok("another visitor gets another key", key not in call("GET", "/.env", headers={"X-Forwarded-For": "198.51.100.7"}, raw=True)[1].decode())
+ok("made-up key is refused", call("GET", "/internal/ai/v1/models", headers={"Authorization": "Bearer sk-int-0123456789abcdef"})[0] == 401)
+ok("fake key works in the fake place", call("GET", "/internal/ai/v1/models", headers={"Authorization": "Bearer " + key})[0] == 200)
+ok("fake login", "new password" in call("POST", "/internal/login", f"user=portal-admin&password={pw}".encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}, raw=True)[1].decode())
+ok("fake password opens nothing real", call("POST", "/api/v1/auth/login", {"password": pw})[0] == 401)
+ok("fake key opens nothing real", call("GET", "/api/v1/overview", headers={"Authorization": "Bearer " + key})[0] == 401)
+
 # monitors
 s, m, _ = call("POST", "/api/v1/monitors", {"name": "Tëst \"q\"", "group": "Tmp", "type": "http", "url": BASE + "/api/v1/health", "interval": "1h", "timeout": "5s", "conditions": ["[STATUS] == 200"], "headers": {"Authorization": "Bearer sekrit"}, "tags": ["a"], "paused": False, "dns": None}, C)
 ok("create", s == 201, str(m))

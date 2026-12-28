@@ -102,7 +102,7 @@ pub fn is_injection(uri: str) -> bool {
 
 pub fn is_trap(cfg: Config, host: str, path: str) -> bool {
     if !cfg.traps.enabled || !cfg.traps.hosts.contains(host) { return false }
-    path == LURE_PATH || cfg.traps.paths.contains(path)
+    path.starts_with(BAIT_ROOT) || cfg.traps.paths.contains(path)
 }
 
 pub fn bump_key(mut m: Map<str, u64>, key: str, cap: u64) {

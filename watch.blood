@@ -1,0 +1,238 @@
+namespace periods
+
+// Notices when the server itself changes: SSH keys, accounts, open ports, scheduled jobs, services
+// and login settings. The traps show who knocks; this shows whether someone got in. It only
+// reads, and without root it sees what its own user can see.
+
+@derive(std.Json)
+pub struct WatchCfg { enabled: bool = true, skip: Vec<str> = [] }
+
+/// Things found, by kind: a fingerprint and how to call it.
+pub struct Seen { kinds: Map<str, Map<str, str>> = Map.new() }
+
+pub struct Watch { known: Map<str, Map<str, str>>, last: Map<str, Map<str, str>>, at: u64, dirty: bool }
+
+pub const WATCH_KINDS: Vec<(str, str)> = [("keys", "SSH keys"), ("accounts", "Accounts and sudo"), ("ports", "Open ports"), ("jobs", "Scheduled jobs"), ("services", "Services"), ("settings", "Login settings")]
+
+/// Text safe to send to a phone: one line, no odd characters.
+pub fn label(s: str, max: u64) -> str { clip(one_line(s), max) }
+
+/// One line of authorized_keys as (fingerprint, name). The key itself never leaves this function.
+pub fn key_line(line: str, user: str) -> Option<(str, str)> {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let w = split_ws(t)
+    let i: u64 = 0
+    while i < w.len() && !(w[i].starts_with("ssh-") || w[i].starts_with("ecdsa-") || w[i].starts_with("sk-")) { i = i + 1 }
+    if i + 1 >= w.len() { return .None }
+    let name = if i + 2 < w.len() { safe_token(w[i + 2], 40) } else { "no name" }
+    .Some((text_hash("${user} ${t}"), "${user} (${name})"))
+}
+
+/// Accounts that can log in or have full rights, and members of groups that lead to root.
+pub fn account_items(passwd: str, group: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in passwd.lines() {
+        let f = line.split(":")
+        if f.len() < 7 { continue }
+        let shell = f[6].trim()
+        let user = safe_token(f[0], 40)
+        if f[2] == "0" { out.insert("root:${user}", "${user} (full root rights)") }
+        else if !shell.is_empty() && !shell.ends_with("nologin") && !shell.ends_with("false") && !shell.ends_with("sync") { out.insert("login:${user}", "${user} (can log in)") }
+    }
+    let strong: Vec<str> = ["sudo", "wheel", "admin", "root", "docker"]
+    for line in group.lines() {
+        let f = line.split(":")
+        if f.len() < 4 || !strong.contains(f[0]) { continue }
+        for u in f[3].split(",") { let n = safe_token(u.trim(), 40); if !n.is_empty() { out.insert("group:${f[0]}:${n}", "${n} (now in the ${f[0]} group)") } }
+    }
+    out
+}
+
+/// Listening TCP ports that are reachable from outside the machine, from /proc/net/tcp or tcp6.
+pub fn port_items(table: str, mut out: Map<str, str>) {
+    for line in table.lines() {
+        let w = split_ws(line)
+        if w.len() < 4 || w[3] != "0A" { continue }
+        let a = w[1].split(":")
+        if a.len() != 2 || a[1].len() != 4 { continue }
+        // Addresses are little-endian hex: 127.x.x.x ends in 7F, and ::1 in 01000000.
+        let v6 = a[0].len() == 32
+        let mapped = v6 && a[0].starts_with("0000000000000000FFFF0000")
+        if (!v6 || mapped) && a[0].ends_with("7F") || a[0] == "00000000000000000000000001000000" { continue }
+        let port: u64 = 0
+        let i: u64 = 0
+        while i < 4 { port = port * 16 + (hex_digit(a[1].byte(i)) ?? 0u8).to_u64(); i = i + 1 }
+        out.insert("${port}", "port ${port}")
+    }
+}
+
+/// Adds a file under its content, or under its time and size when it can't be read.
+pub fn file_item(path: str, mut out: Map<str, str>) needs { std.sys.Fs } {
+    let s = file_stamp(path)
+    if s.is_empty() { return }
+    let text = if file_size(path) > 1048576 { "" } else { read_or(path, "") }
+    out.insert(text_hash("${path}|${if text.is_empty() { s } else { text }}"), label(path, 120))
+}
+
+/// Files in a folder with one of these endings (any when empty). Links count by name only, since
+/// a package update changes what they point to.
+pub fn dir_items(dir: str, ends: Vec<str>, mut out: Map<str, str>) needs { std.sys.Fs } {
+    let list = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in list {
+        if e.name.starts_with(".") { continue }
+        let p = "${dir}/${e.name}"
+        if e.kind is .Dir { if e.name.ends_with(".service.d") { dir_items(p, [".conf"], mut out) }; continue }
+        let fits = ends.len() == 0
+        for x in ends { if e.name.ends_with(x) { fits = true } }
+        if !fits { continue }
+        if e.kind is .Symlink { out.insert(text_hash("${p}|link"), label(p, 120)) } else { file_item(p, mut out) }
+    }
+}
+
+/// Everything visible right now. A kind that can't be read at all is left out.
+pub fn look_around(cfg: Config) -> Seen needs { std.sys.Fs } {
+    let s = Seen {}
+    let passwd = read_or("/etc/passwd", "")
+    let units: Vec<str> = [".service", ".timer", ".socket", ".path"]
+    let services: Map<str, str> = Map.new()
+    dir_items("/etc/systemd/system", units, mut services)
+    if !passwd.is_empty() {
+        let acc = account_items(passwd, read_or("/etc/group", ""))
+        file_item("/etc/sudoers", mut acc)
+        // The folder's own time changes when a rule is added, even if it can't be listed.
+        file_item("/etc/sudoers.d", mut acc)
+        s.kinds.insert("accounts", acc)
+        let keys: Map<str, str> = Map.new()
+        let homes = Vec.new<str>()
+        for line in passwd.lines() {
+            let f = line.split(":")
+            if f.len() < 7 || homes.contains(f[5]) || f[5].len() < 2 { continue }
+            homes.push(f[5].clone())
+            for n in ["authorized_keys", "authorized_keys2"] {
+                for l in read_or("${f[5]}/.ssh/${n}", "").lines() { if key_line(l, safe_token(f[0], 40)) is .Some(k) { keys.insert(k.0.clone(), k.1.clone()) } }
+            }
+            dir_items("${f[5]}/.config/systemd/user", units, mut services)
+        }
+        s.kinds.insert("keys", keys)
+    }
+    if services.len() > 0 { s.kinds.insert("services", services) }
+    let tcp = read_or("/proc/net/tcp", "")
+    if !tcp.is_empty() {
+        let ports: Map<str, str> = Map.new()
+        port_items(tcp, mut ports)
+        port_items(read_or("/proc/net/tcp6", ""), mut ports)
+        s.kinds.insert("ports", ports)
+    }
+    let jobs: Map<str, str> = Map.new()
+    file_item("/etc/crontab", mut jobs)
+    for d in ["cron.d", "cron.hourly", "cron.daily", "cron.weekly", "cron.monthly"] { dir_items("/etc/${d}", [], mut jobs) }
+    // Personal crontabs are private, but saving one always changes the folder's time.
+    let spool = file_stamp("/var/spool/cron/crontabs")
+    if !spool.is_empty() { jobs.insert(text_hash("spool|${spool}"), "someone's personal crontab") }
+    if jobs.len() > 0 { s.kinds.insert("jobs", jobs) }
+    let set: Map<str, str> = Map.new()
+    file_item("/etc/ssh/sshd_config", mut set)
+    dir_items("/etc/ssh/sshd_config.d", [], mut set)
+    file_item("/etc/ld.so.preload", mut set)
+    if set.len() > 0 { s.kinds.insert("settings", set) }
+    for k in cfg.watch.skip { let _ = s.kinds.remove(k) }
+    s
+}
+
+/// Compares a look around with what is known. New things count once they show up twice in a row,
+/// so a file caught halfway through a save is not news. The first look at a kind only learns.
+pub fn compare(mut w: Watch, s: Seen, mut out: Vec<Event>) {
+    for kind in s.kinds.keys() {
+        let now = s.kinds.lookup(kind) ?? Map.new()
+        if !w.known.contains(kind) { w.known.insert(kind.clone(), now.clone()); w.last.insert(kind.clone(), now.clone()); w.dirty = true; continue }
+        let known = w.known.lookup(kind) ?? Map.new()
+        let last = w.last.lookup(kind) ?? Map.new()
+        let fresh = Vec.new<str>()
+        for id in now.keys() {
+            if known.contains(id) || !last.contains(id) { continue }
+            let name = now.lookup(id) ?? ""
+            known.insert(id.clone(), name.clone())
+            if !fresh.contains(name) { fresh.push(name) }
+        }
+        // A thing that is gone twice in a row is forgotten, so it is news again if it comes back.
+        // Ports stay known, because services restart.
+        let gone = Vec.new<str>()
+        if kind != "ports" && w.last.contains(kind) { for id in known.keys() { if !now.contains(id) && !last.contains(id) { gone.push(id.clone()) } } }
+        for id in gone { let _ = known.remove(id) }
+        if fresh.len() > 0 || gone.len() > 0 { w.known.insert(kind.clone(), known); w.dirty = true }
+        w.last.insert(kind.clone(), now.clone())
+        if fresh.len() == 0 { continue }
+        fresh.sort()
+        let more = if fresh.len() > 5 { " and ${fresh.len() - 5} more" } else { "" }
+        out.push(Event { kind: "new_${kind}", text: "${std.text.join(if fresh.len() > 5 { fresh.slice(0, 5) } else { fresh }, ", ")}${more}" })
+    }
+}
+
+pub fn watch_file(cfg: Config) -> str { "${cfg.state_dir}/watch.json" }
+
+pub fn load_known(cfg: Config) -> Map<str, Map<str, str>> needs { std.sys.Fs } {
+    try { std.json.decode<Map<str, Map<str, str>>>(read_or(watch_file(cfg), "{}"))? } catch { _ => Map.new() }
+}
+
+pub fn watch_open(cfg: Config) -> Watch needs { std.sys.Fs } { Watch { known: load_known(cfg), last: Map.new(), at: 0, dirty: false } }
+
+pub fn watch_tick(cfg: Config, mut w: Watch, mut out: Vec<Event>, now: u64) needs { std.sys.Fs } {
+    if !cfg.watch.enabled || now < w.at + 60 { return }
+    w.at = now
+    compare(mut w, look_around(cfg), mut out)
+}
+
+/// Saved after the alerts went out, so a crash in between repeats an alert and never loses one.
+pub fn watch_save(cfg: Config, mut w: Watch) needs { std.sys.Fs } {
+    if w.dirty && save_json(watch_file(cfg), std.json.encode(w.known)) { w.dirty = false }
+}
+
+test "accounts, keys and ports are read" {
+    let a = account_items("root:x:0:0::/root:/bin/bash\nsam:x:1000:1000::/home/sam:/bin/bash\nwww:x:33:33::/var/www:/usr/sbin/nologin\nevil:x:0:0::/:/bin/sh\n", "sudo:x:27:sam,eve\naudio:x:29:sam\n")
+    assert a.len() == 5
+    assert (a.lookup("root:evil") ?? "") == "evil (full root rights)"
+    assert a.contains("group:sudo:eve")
+    let k = key_line("from=\"10.0.0.1\" ssh-ed25519 AAAAC3SECRET sam@laptop", "sam") ?? { assert false; return }
+    assert k.1 == "sam (sam@laptop)"
+    assert key_line("# ssh-ed25519 AAAA x", "sam").is_none()
+    let p: Map<str, str> = Map.new()
+    port_items("sl local\n 0: 00000000:0016 00000000:0000 0A x\n 1: 0100007F:0BB8 00000000:0000 0A x\n 2: 00000000:1F90 00000000:0000 01 x\n", mut p)
+    port_items(" 0: 00000000000000000000000001000000:0BB9 0:0 0A x\n 1: 0000000000000000FFFF00000100007F:0BBA 0:0 0A x\n 2: 00000000000000000000000000000000:01BB 0:0 0A x\n", mut p)
+    assert p.len() == 2
+    assert p.contains("22") && p.contains("443")
+}
+
+pub fn one_kind(kind: str, ids: Vec<str>) -> Seen {
+    let m: Map<str, str> = Map.new()
+    for i in ids { m.insert(i.clone(), "name ${i}") }
+    let s = Seen {}
+    s.kinds.insert(kind.clone(), m)
+    s
+}
+
+test "changes are news once, and only when they stay" {
+    let w = Watch { known: Map.new(), last: Map.new(), at: 0, dirty: false }
+    let out = Vec.new<Event>()
+    compare(mut w, one_kind("keys", ["a"]), mut out)
+    assert out.len() == 0
+    compare(mut w, one_kind("keys", ["a", "b"]), mut out)
+    assert out.len() == 0
+    compare(mut w, one_kind("keys", ["a", "b"]), mut out)
+    assert out.len() == 1 && out[0].text == "name b" && out[0].kind == "new_keys"
+    compare(mut w, one_kind("keys", ["a", "b"]), mut out)
+    // A blink is not a change.
+    compare(mut w, one_kind("keys", ["a"]), mut out)
+    compare(mut w, one_kind("keys", ["a", "b"]), mut out)
+    compare(mut w, one_kind("keys", ["a", "b"]), mut out)
+    assert out.len() == 1
+    // Gone for good, then back: that is news.
+    let i: u64 = 0
+    while i < 2 { compare(mut w, one_kind("keys", ["a"]), mut out); i = i + 1 }
+    while i < 4 { compare(mut w, one_kind("keys", ["a", "b"]), mut out); i = i + 1 }
+    assert out.len() == 2
+    // After a restart nothing is announced again.
+    let r = Watch { known: w.known.clone(), last: Map.new(), at: 0, dirty: false }
+    while i < 7 { compare(mut r, one_kind("keys", ["a", "b"]), mut out); i = i + 1 }
+    assert out.len() == 2
+}

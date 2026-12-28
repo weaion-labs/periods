@@ -19,7 +19,8 @@
 | **Uptime** | HTTP, TCP, TLS, DNS and WebSocket checks, sorted into categories, with incidents and 90 days of history. A slow site shows as slow, not down. |
 | **Traffic** | Hits, visitors, bots, AI bots and errors for every site, read from your Caddy log. No tracking script. |
 | **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
-| **Traps** | Fake SSH ports and fake pages like `/.env` that write down who took the bait. |
+| **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. |
+| **Traps** | Fake SSH ports and fake pages like `/.env`. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
 | **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
 | **Extras** | Maintenance windows, config editor with history and restore, badges, RSS and `/metrics`. |
 
@@ -143,8 +144,25 @@ the log.
 List the sites that should serve fake pages in `traps.hosts`, and send the trap paths on those sites
 to Periods. On any other site, a readable secret file is reported as a real leak.
 
+The fake `.env` holds an admin login and an AI key that are different for every visitor. They lead to
+fake pages under `/internal/`, so send that path to Periods too. Trap hits are only counted. You get
+an alert when someone comes back and uses a key, with the visit it came from.
+
 `robots.txt` on the dashboard also names an off-limits folder. Only crawlers that ignore the rules end
 up there.
+
+</details>
+
+<details>
+<summary><b>Server watch</b></summary>
+<br>
+
+On by default. Once a minute Periods looks at SSH keys, accounts and sudo rights, open ports, cron
+jobs, systemd services and the SSH settings. The first look only learns what is there. Your own
+changes alert too, so resolve those cases.
+
+Without root it can't read other users' keys or root's. It also can't stop someone who already is
+root from hiding. To leave a kind out, add it to `watch.skip` in `periods.yaml`.
 
 </details>
 

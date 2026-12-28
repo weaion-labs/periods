@@ -104,12 +104,14 @@ def security(root, now):
     put(f"{root}/var/state.json", {
         "cases": [
             case(1, "SSH_NEW_LOGIN", "high", "SSH login from a new address", "deploy logged in from 198.51.100.24", ["If this was you, resolve it.", "If not, remove the key and change the password."], ip="198.51.100.24"),
-            case(2, "WEB_TRAP_HIT", "medium", "Web trap touched", "candles.example.com/.env (Go script)", ["A bot fell for a decoy. Nothing to fix."], ip="203.0.113.48", count=23, ago=3800),
+            case(2, "FAKE_KEY_USED", "high", "Someone used a stolen fake key", "Used at candles.example.com/internal/ai/v1/models. Taken from candles.example.com/.env by 203.0.113.48.", ["Nothing was lost, the key is fake.", "Someone is really trying to get in, so check that the recent SSH logins are yours."], ip="203.0.113.201", ago=3800),
             case(3, "WEB_SENSITIVE_EXPOSED", "critical", "A secret file is readable on the web", "blog.example.net/.env answered 200 with 412 bytes", ["Change every secret that was in the file."], status="resolved", ago=400000),
         ],
         "days": days,
         "logins": [{"time": iso(now - ago), "ip": ip, "user": "deploy", "fresh": ago == 3000} for ago, ip in ((90000, "192.0.2.77"), (9000, "192.0.2.77"), (3000, "198.51.100.24"))],
         "login_ips": ["192.0.2.77", "198.51.100.24"]})
+    put(f"{root}/var/baits.jsonl", "".join(json.dumps({"token": f"{i:016x}", "time": iso(now - i * 7000)}) + "\n" for i in range(41)))
+    put(f"{root}/var/watch.json", {k: {f"{k}{i}": "" for i in range(n)} for k, n in (("keys", 2), ("accounts", 4), ("ports", 3), ("jobs", 9), ("services", 14), ("settings", 2))})
     put(f"{root}/var/heartbeat.json", {"host": "demo", "time": iso(now), "last_run_seconds": int(now) + 86000, "errors": []})
 
 
