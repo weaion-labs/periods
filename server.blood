@@ -676,7 +676,7 @@ pub fn static_name(path: str) -> Option<str> {
 pub fn static_file(h: view Hub, r: Req) -> Resp needs { std.sys.Fs } {
     let name = static_name(r.path) ?? return Resp { code: 404, ctype: "text/plain; charset=utf-8", text: "Not found\n" }
     let file = "${h.web_dir}/${name}"
-    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else if name == "index.html" { "no-cache" } else { "public, max-age=86400" }
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else if name == "index.html" || name == "sw.js" { "no-cache" } else { "public, max-age=86400" }
     let zip = r.head("accept-encoding").contains("gzip") && file_there("${file}.gz")
     let raw = try { std.sys.Fs.read(if zip { "${file}.gz" } else { file })? } catch { _ => {
         if name == "index.html" { return Resp { code: 503, ctype: "text/plain; charset=utf-8", text: "The dashboard files are missing. Build web/ and set web_dir in the config.\n" } }

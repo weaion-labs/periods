@@ -112,6 +112,16 @@ Conditions can also check the reply, like `[BODY].status == ok`, or a certificat
 the environment. Saving from the dashboard removes comments from `monitors.yaml`.
 
 <details>
+<summary><b>Install it on your phone</b></summary>
+<br>
+
+Open the dashboard over HTTPS. On Android, pick "Install app" in the Chrome menu. On iPhone, tap
+Share, then "Add to Home Screen". It needs a connection and never shows saved numbers. Without one it
+says it can't reach Periods.
+
+</details>
+
+<details>
 <summary><b>Traffic from Caddy</b></summary>
 <br>
 

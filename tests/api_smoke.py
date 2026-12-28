@@ -152,6 +152,9 @@ ok("absolute huge length", b" 400 " in wire(b"POST / HTTP/1.1\r\nHost: x\r\nCont
 for p in ["/../periods.json", "/assets/..%2f..%2fx", "/%2e%2e/x.js", "/monitors.yaml", "/.htaccess"]:
     out = wire(f"GET {p} HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode())
     ok(f"no file at {p}", b" 404 " in out.split(b"\r\n")[0] or b" 400 " in out.split(b"\r\n")[0], out[:80])
+for f, kind in (("manifest.webmanifest", "application/manifest+json"), ("sw.js", "text/javascript"), ("offline.html", "text/html"), ("icon-512.png", "image/png")):
+    s, _, h = call("GET", "/" + f, raw=True)
+    ok("install file " + f, s == 200 and {k.lower(): v for k, v in h.items()}["content-type"].startswith(kind))
 _, _, h = call("GET", "/", raw=True)
 ok("security headers", "frame-ancestors 'none'" in h["Content-Security-Policy"] and h["X-Content-Type-Options"] == "nosniff")
 ok("HEAD has no body", wire(f"HEAD / HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode()).endswith(b"\r\n\r\n"))
