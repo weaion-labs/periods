@@ -1,59 +1,120 @@
-# Periods
+<p align="center">
+  <img src="docs/images/logo.svg" alt="Periods: uptime, traffic and security for one server" width="720">
+</p>
 
-One small tool for a server you own: uptime checks, visitor traffic per project, and a security
-sentinel. Written in [Blood](https://blood-lang.org), with the dashboard from Supper in blood red.
+<p align="center">
+  Know when a site goes down, who visits it, and who is trying to break in.<br>
+  One small program and one dashboard, written in <a href="https://blood-lang.org">Blood</a>.
+</p>
 
-Periods only watches. It never blocks an address, touches a firewall, kills a process or changes an
-account.
+![The monitors page: twelve sites in four categories, one of them slow](docs/images/monitors.png)
+
+> **Periods only watches.** It never blocks an address, touches a firewall, kills a process or
+> changes an account.
 
 ## What you get
 
-- **Monitors** in categories: HTTP, TCP, TLS, DNS and WebSocket checks with conditions such as
-  `[STATUS] == 200`, `[RESPONSE_TIME] < 500`, `[BODY].status == ok` or
-  `[CERTIFICATE_EXPIRATION] > 168h`. A site that only misses its `[RESPONSE_TIME]` limit shows as
-  slow, not down, and does not alert. Incidents, 90 days of uptime, badges, RSS, `/metrics`.
-- **Traffic** per site from the Caddy access log: hits, visitors, bots, AI bots, errors, top
-  pages and top bots. Scanners are grouped, one line per address and day; red flags are kept for what
-  needs you, like a secret file that anyone can read.
-- **Security**: SSH logins from new addresses, logins after repeated failures, secret files that are
-  readable on the web, tripwire files. SSH bots are just a number per day.
-- **Traps**: fake SSH ports and fake pages (`/.env`, `/wp-login.php` and friends) that write down who
-  took the bait. `robots.txt` hides a folder that only badly behaved crawlers open.
-- **Alerts**: ntfy, email, webhook, Discord, Slack, Telegram, Gotify. Security alerts can go through
-  the same providers.
-- **Config page**: edit monitors in a form or as YAML, with line errors, history and restore.
-- Everything older than 90 days is dropped, and logs have a size cap.
+| | |
+| --- | --- |
+| **Uptime** | HTTP, TCP, TLS, DNS and WebSocket checks, sorted into categories, with incidents and 90 days of history. A slow site shows as slow, not down. |
+| **Traffic** | Hits, visitors, bots, AI bots and errors for every site, read from your Caddy log. No tracking script. |
+| **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
+| **Traps** | Fake SSH ports and fake pages like `/.env` that write down who took the bait. |
+| **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
+| **Extras** | Maintenance windows, config editor with history and restore, badges, RSS and `/metrics`. |
+
+Everything older than 90 days is deleted, and logs have a size cap.
+
+## Screenshots
+
+**Traffic.** Scanners are grouped, one line per address and day. Red flags are only for what needs you.
+
+![The traffic page](docs/images/traffic.png)
+
+**Security.** Each case says what happened and what to do.
+
+![The security page](docs/images/security.png)
+
+<details>
+<summary><b>More:</b> one monitor, light mode, phone</summary>
+<br>
+
+![One monitor in detail](docs/images/monitor.png)
+
+![Light mode](docs/images/light.png)
+
+<img src="docs/images/mobile.png" alt="Periods on a phone" width="320">
+
+</details>
+
+The sites and numbers in these pictures are made up.
 
 ## Install
 
-Needs Blood `0.0.25`, `curl` 7.86 or newer, `openssl`, and `bun` to build the dashboard.
+You need Blood `0.0.25`, `curl` 7.86 or newer, `openssl`, and `bun` to build the dashboard.
+
+**1. Build**
 
 ```sh
 (cd web && bun install && bun run build)
 blood pkg fetch
+mkdir -p ~/.local/bin ~/.local/share/periods
 blood build periods.main -o ~/.local/bin/periods
-mkdir -p ~/.local/share/periods && cp -r web/dist ~/.local/share/periods/web
+cp -r web/dist ~/.local/share/periods/web
+```
 
+**2. Set up**
+
+```sh
 mkdir -p ~/periods && cd ~/periods
 periods init                 # or: periods init --mode system
 ```
 
-`init` writes `periods.yaml`, `monitors.yaml`, `web.env` with a random password, and systemd units,
-then prints the next step. The dashboard listens on `127.0.0.1:8787`; put a reverse proxy with HTTPS
-in front of it.
+This writes the two config files, systemd units, and `web.env` with a random password. It then prints
+the command that starts everything.
 
-## Two config files
+**3. Open it**
+
+The dashboard listens on `127.0.0.1:8787`. Put a reverse proxy with HTTPS in front of it before you
+open it to the internet.
+
+## Configure
+
+There are two config files:
 
 | File | Holds | Editable in the dashboard |
 | --- | --- | --- |
-| `periods.yaml` | log sources, sentinel channels, fake ports, traps, traffic log | no |
-| `monitors.yaml` | title, monitors, alert providers, maintenance | yes |
+| `monitors.yaml` | monitors, alert providers, maintenance, title | yes |
+| `periods.yaml` | log sources, security alerts, traps, traffic log | no |
 
-They are separate because sources and `exec` channels run commands. Someone who gets into the
-dashboard must not be able to run anything on the server. Comments in `monitors.yaml` are lost when
-you save from the dashboard. A secret written as `${NAME}` is read from the environment.
+They are separate on purpose. `periods.yaml` can run commands, so someone who gets into the dashboard
+must not be able to change it.
 
-## Traffic from Caddy
+A monitor looks like this:
+
+```yaml
+monitors:
+  - id: blog
+    name: Blog
+    group: Personal
+    type: http
+    url: https://blog.example.com
+    interval: 1m
+    conditions:
+      - '[STATUS] == 200'
+      - '[RESPONSE_TIME] < 500'
+```
+
+Conditions can also check the reply, like `[BODY].status == ok`, or a certificate, like
+`[CERTIFICATE_EXPIRATION] > 168h`. See [`monitors.example.yaml`](monitors.example.yaml) and
+[`periods.example.yaml`](periods.example.yaml) for more. Write a secret as `${NAME}` to read it from
+the environment. Saving from the dashboard removes comments from `monitors.yaml`.
+
+<details>
+<summary><b>Traffic from Caddy</b></summary>
+<br>
+
+Add this to each site in your Caddyfile:
 
 ```caddyfile
 log {
@@ -66,41 +127,69 @@ log {
 }
 ```
 
-Then set `analytics.enabled: true` and `analytics.log_path`. Name the sites that should serve decoys
-in `traps.hosts` and route the trap paths there to Periods. On any other site, a readable secret file
-is reported as an incident, not as a trap.
+Then set `analytics.enabled: true` and `analytics.log_path` in `periods.yaml`. The user that runs
+Periods must be able to read the log.
 
-## Watching Periods itself
+[`deploy/caddy-periods-log.py`](deploy/caddy-periods-log.py) prints a copy of your Caddyfile with this
+added to every site. Its version also keeps cookies, login headers and common secrets in links out of
+the log.
 
-`GET /api/v1/ready` answers 200 while the uptime checks and the sentinel are both running, and 503
-when either has stalled. It needs no login. Tie an outside heartbeat to it, for example in cron:
+</details>
+
+<details>
+<summary><b>Fake pages</b></summary>
+<br>
+
+List the sites that should serve fake pages in `traps.hosts`, and send the trap paths on those sites
+to Periods. On any other site, a readable secret file is reported as a real leak.
+
+`robots.txt` on the dashboard also names an off-limits folder. Only crawlers that ignore the rules end
+up there.
+
+</details>
+
+<details>
+<summary><b>Get told when Periods itself stops</b></summary>
+<br>
+
+`GET /api/v1/ready` answers 200 while the uptime checks and the security part are both running, and
+503 when either has stalled. It needs no login. Tie an outside heartbeat service to it with cron:
 
 ```sh
 * * * * * curl -fsS -m 10 -o /dev/null http://127.0.0.1:8787/api/v1/ready && curl -fsS -m 10 -o /dev/null https://YOUR-HEARTBEAT-URL
 ```
 
-## Processes
+</details>
+
+<details>
+<summary><b>Commands</b></summary>
+<br>
 
 | Command | Job |
 | --- | --- |
 | `periods web` | dashboard, API and uptime checks |
 | `periods run-loop` | security logs, traffic, tripwires, cleanup |
 | `periods honey` | fake SSH ports |
+| `periods check` | checks both config files |
+| `periods test-alert` | sends a test security alert |
 
 `periods help` lists the rest.
 
-## Security notes
+</details>
 
-- Without `--auth password` it only listens on loopback and only answers to local host names.
+## How it protects itself
+
+- Without a password it only listens on the server itself and only answers to local host names.
 - Sessions last 12 hours (`PERIODS_SESSION_HOURS`), are stored hashed, and end when the password
   changes. Ten wrong passwords from one address lock it out for ten minutes.
-- Writes need a matching `Origin`. Pages ship a strict content security policy and load nothing from
+- Changes need a matching `Origin`. Pages have a strict content security policy and load nothing from
   other hosts.
-- Secrets never reach the browser and are passed to `curl` over stdin, not on the command line.
+- Saved secrets never reach the browser or the process list.
 
-## Tests
+## Development
 
 ```sh
 blood test
 python3 tests/api_smoke.py http://127.0.0.1:8787 <password>   # throwaway config only, it edits monitors
+python3 docs/demo.py /tmp/periods-demo                        # demo data, also used for the screenshots
 ```
