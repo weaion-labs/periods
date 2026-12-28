@@ -10,9 +10,11 @@ account.
 
 - **Monitors** in categories: HTTP, TCP, TLS, DNS and WebSocket checks with conditions such as
   `[STATUS] == 200`, `[RESPONSE_TIME] < 500`, `[BODY].status == ok` or
-  `[CERTIFICATE_EXPIRATION] > 168h`. Incidents, 90 days of uptime, badges, RSS, `/metrics`.
-- **Traffic** per site from the Caddy access log: hits, visitors, bots, AI bots, errors, red flags,
-  top pages and top bots.
+  `[CERTIFICATE_EXPIRATION] > 168h`. A site that only misses its `[RESPONSE_TIME]` limit shows as
+  slow, not down, and does not alert. Incidents, 90 days of uptime, badges, RSS, `/metrics`.
+- **Traffic** per site from the Caddy access log: hits, visitors, bots, AI bots, errors, top
+  pages and top bots. Scanners are grouped, one line per address and day; red flags are kept for what
+  needs you, like a secret file that anyone can read.
 - **Security**: SSH logins from new addresses, logins after repeated failures, secret files that are
   readable on the web, tripwire files. SSH bots are just a number per day.
 - **Traps**: fake SSH ports and fake pages (`/.env`, `/wp-login.php` and friends) that write down who
@@ -67,6 +69,15 @@ log {
 Then set `analytics.enabled: true` and `analytics.log_path`. Name the sites that should serve decoys
 in `traps.hosts` and route the trap paths there to Periods. On any other site, a readable secret file
 is reported as an incident, not as a trap.
+
+## Watching Periods itself
+
+`GET /api/v1/ready` answers 200 while the uptime checks and the sentinel are both running, and 503
+when either has stalled. It needs no login. Tie an outside heartbeat to it, for example in cron:
+
+```sh
+* * * * * curl -fsS -m 10 -o /dev/null http://127.0.0.1:8787/api/v1/ready && curl -fsS -m 10 -o /dev/null https://YOUR-HEARTBEAT-URL
+```
 
 ## Processes
 

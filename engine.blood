@@ -254,6 +254,18 @@ pub fn sentinel_beat(cfg: Config, now: u64) -> (bool, Heartbeat) needs { std.sys
     (hb.last_run_seconds + 120 > now, hb)
 }
 
+/// What has stopped working inside Periods itself, or "" when all is well.
+pub fn stalled(h: view Hub, now: u64) -> str needs { std.sys.Fs } {
+    let late = h.m.with { mut e =>
+        let n: u64 = 0
+        for m in e.fleet.monitors { if !m.paused && (e.next.lookup(m.id) ?? 0) + 180000 < now * 1000 { n = n + 1 } }
+        n
+    }
+    if late > 0 { return "checks" }
+    let b = sentinel_beat(h.cfg, now)
+    if b.1.last_run_seconds > 0 && !b.0 { "sentinel" } else { "" }
+}
+
 pub fn security_summary(cfg: Config, now: u64) -> SecuritySummary needs { std.sys.Fs } {
     let st = load_state(cfg)
     let s = SecuritySummary { sentinel_ok: sentinel_beat(cfg, now).0 }
@@ -296,7 +308,7 @@ pub fn tally(h: view Hub, f: Fleet, incidents: Vec<Incident>, slim: bool) -> Tal
         if open.lookup(m.id) is .Some(x) { o.push(",\"open_incident\":${x}") }
         if connected {
             let t = today.hosts.lookup(target_host(m.url)) ?? HostDay {}
-            o.push(",\"traffic\":{\"hits\":${t.hits},\"visitors\":${t.visitors},\"bots\":${t.bots},\"ai_bots\":${t.ai_bots},\"errors\":${t.errors},\"red_flags\":${t.red_flags}}")
+            o.push(",\"traffic\":{\"hits\":${t.hits},\"visitors\":${t.visitors},\"bots\":${t.bots},\"ai_bots\":${t.ai_bots},\"errors\":${t.errors},\"red_flags\":${t.red_flags},\"probes\":${t.probes}}")
         }
         o.push("}")
         views.push(o)

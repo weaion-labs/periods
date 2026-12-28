@@ -150,15 +150,31 @@ pub fn tls_info(version: str, cipher: str, subject: str, issuer: str, expires: s
     t
 }
 
+/// A site that answers correctly but late is slow, not down.
 pub fn finish_probe(mut r: ProbeResult, m: Monitor, c: CondCtx) {
-    let all = true
+    let broken = r.errors.len() > 0
+    let slow = m.degraded_threshold_ms > 0 && r.duration_ms >= m.degraded_threshold_ms
     for raw in m.conditions {
         let x = cond_eval(raw, c)
-        if !x.success { all = false }
+        if !x.success { if raw.trim().starts_with("[RESPONSE_TIME]") && x.error.is_empty() { slow = true } else { broken = true } }
         r.condition_results.push(x)
     }
-    r.success = all && r.errors.len() == 0
-    r.status = if !r.success { "down" } else if m.degraded_threshold_ms > 0 && r.duration_ms >= m.degraded_threshold_ms { "degraded" } else { "up" }
+    r.success = !broken
+    r.status = if broken { "down" } else if slow { "degraded" } else { "up" }
+}
+
+pub fn outcome(code: u64, ms: u64, err: str) -> str {
+    let r = ProbeResult { duration_ms: ms }
+    if !err.is_empty() { r.errors.push(err.clone()) }
+    finish_probe(mut r, Monitor { conditions: ["[STATUS] == 200", "[RESPONSE_TIME] < 500"] }, CondCtx { status: code, rt_ms: ms })
+    "${r.status} ${r.success}"
+}
+
+test "slow is not down" {
+    assert outcome(200, 100, "") == "up true"
+    assert outcome(200, 900, "") == "degraded true"
+    assert outcome(500, 900, "") == "down false"
+    assert outcome(200, 900, "timed out") == "down false"
 }
 
 // ---------- curl ----------

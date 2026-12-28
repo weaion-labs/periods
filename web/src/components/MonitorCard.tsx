@@ -34,8 +34,8 @@ export function MonitorCard({ monitor, flashing, onSelect, onTrigger }: MonitorC
   const subline =
     monitor.status === 'down' && monitor.open_incident
       ? monitor.open_incident.summary
-      : monitor.status === 'degraded' && monitor.config.degraded_threshold_ms
-        ? `Above ${monitor.config.degraded_threshold_ms}ms latency budget`
+      : monitor.status === 'degraded'
+        ? 'Works, but slower than its limit'
         : compactURL(monitor.config.url)
 
   return (

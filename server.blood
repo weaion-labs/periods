@@ -295,6 +295,10 @@ pub fn route(h: view Hub, r: Req) -> Resp needs { Io, std.os.Libc } {
         if r.method != "DELETE" && !ascii_lower(r.head("content-type")).starts_with("application/json") { return err_json(415, "application/json is required") }
     }
     if p == "/api/v1/health" { return ok_json("{\"status\":\"ok\",\"service\":\"periods\",\"timestamp\":\"${iso_ms(now_ns())}\"}") }
+    if p == "/api/v1/ready" {
+        let s = stalled(h, now_seconds())
+        return if s.is_empty() { ok_json("{\"status\":\"ok\"}") } else { err_json(503, "${s} stalled") }
+    }
     if p.starts_with("/api/v1/auth/") { return auth_route(h, r, p[13..p.len()].clone()) }
     let public = fleet_public(h)
     if public && p == "/api/v1/status" { return public_status(h) }

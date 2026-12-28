@@ -319,6 +319,8 @@ export interface SiteCounts {
   ai_bots: number
   errors: number
   red_flags: number
+  /** Scanner tries: probes, attack strings, traps. */
+  probes: number
 }
 
 export interface SecuritySummary {
@@ -369,7 +371,7 @@ export interface SiteTraffic extends SiteCounts {
   name: string
   group: string
   bytes: number
-  days: Array<SiteCounts & { day: string }>
+  days: Array<Omit<SiteCounts, 'probes'> & { day: string }>
   top_paths: Array<{ name: string; hits: number }>
   top_bots: Array<{ name: string; hits: number }>
 }
@@ -382,6 +384,9 @@ export interface TrafficFlag {
   kind: string
   severity: Severity
   detail: string
+  red: boolean
+  count: number
+  hosts: string[]
 }
 
 export interface TrafficView {

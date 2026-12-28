@@ -4,7 +4,20 @@ namespace periods
 // flags, one small file per day, kept for 90 days.
 
 @derive(std.Json)
-pub struct TrafficFlag { time: str = "", ip: str = "", host: str = "", path: str = "", kind: str = "", severity: str = "low", detail: str = "" }
+pub struct TrafficFlag {
+    /// Latest time, site and path. One entry covers a whole day.
+    time: str = "",
+    ip: str = "",
+    host: str = "",
+    path: str = "",
+    kind: str = "",
+    severity: str = "low",
+    detail: str = "",
+    /// True for what needs a person. False for scanners knocking on doors that are shut.
+    red: bool = false,
+    count: u64 = 1,
+    hosts: Vec<str> = [],
+}
 
 @derive(std.Json)
 pub struct HostDay {
@@ -14,6 +27,8 @@ pub struct HostDay {
     ai_bots: u64 = 0,
     errors: u64 = 0,
     red_flags: u64 = 0,
+    /// Scanner tries: probes, attack strings and traps. Normal on the open internet.
+    probes: u64 = 0,
     bytes: u64 = 0,
     paths: Map<str, u64> = Map.new(),
     agents: Map<str, u64> = Map.new(),
@@ -99,9 +114,39 @@ pub fn first_header(h: Option<Map<str, Vec<str>>>, name: str) -> str {
     ""
 }
 
+/// Hits from one address on one site in a day before it is worth a look. An open dashboard that
+/// refreshes itself stays well below this.
+pub const HIGH_VOLUME: u64 = 10000
+
+pub const MAX_FLAGS: u64 = 300
+
+pub fn flag_rank(kind: str) -> u64 { if kind == "trap" { 3 } else if kind == "injection" { 2 } else { 1 } }
+
+/// Folds repeats into one entry per day: a scanner by its address, a red flag by what it is about.
 pub fn add_flag(mut t: Traffic, f: TrafficFlag) {
-    t.flags.push(f.clone())
-    if t.flags.len() > 300 { t.flags = t.flags.slice(100, t.flags.len()) }
+    let i = t.flags.len()
+    while i > 0 {
+        i = i - 1
+        let o = t.flags[i].clone()
+        if o.red != f.red || o.ip != f.ip && (!f.red || f.kind != "exposed") || o.time.len() < 10 || o.time[0..10] != f.time[0..10] { continue }
+        if f.red && (o.kind != f.kind || o.host != f.host || f.kind == "exposed" && o.path != f.path) { continue }
+        o.count = o.count + 1
+        if f.time >= o.time { o.time = f.time.clone(); o.host = f.host.clone(); o.path = f.path.clone() }
+        if flag_rank(f.kind) > flag_rank(o.kind) { o.kind = f.kind.clone(); o.severity = f.severity.clone() }
+        if !o.hosts.contains(f.host) && o.hosts.len() < 20 { o.hosts.push(f.host.clone()) }
+        t.flags[i] = o
+        return
+    }
+    let n = f.clone()
+    n.hosts = [f.host.clone()]
+    t.flags.push(n)
+    if t.flags.len() <= MAX_FLAGS { return }
+    // Make room by dropping old scanners first, so a busy botnet can't push out a red flag.
+    let keep = Vec.new<TrafficFlag>()
+    let drop: u64 = 0
+    for o in t.flags { if !o.red && drop < 100 { drop = drop + 1 } else { keep.push(o.clone()) } }
+    if keep.len() > MAX_FLAGS { keep = keep.slice(keep.len() - MAX_FLAGS, keep.len()) }
+    t.flags = keep
 }
 
 pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<Event> needs { std.sys.Fs } {
@@ -133,6 +178,7 @@ pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<
     if p.status < 400 { bump_key(mut agg.paths, path, 300) }
     let kind = ""
     let sev = "low"
+    let red = false
     let out: Option<Event> = .None
     let ctype = ascii_lower(first_header(p.resp_headers, "content-type"))
     if is_trap(cfg, host, path) {
@@ -143,13 +189,14 @@ pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<
         // Single-page apps answer every path with their HTML page; that is not a leak.
         kind = "exposed"
         sev = "critical"
+        red = true
         out = .Some(Event { kind: "exposed", text: "${host}${path} answered ${p.status} with ${p.size} bytes" })
     } else if is_probe_path(path) { kind = "probe" }
     else if is_injection(req.uri) { kind = "injection"; sev = "medium" }
-    else if before + 1 == 2000 { kind = "high volume"; sev = "medium" }
+    else if before + 1 == HIGH_VOLUME { kind = "high volume"; sev = "medium"; red = true }
     if !kind.is_empty() {
-        agg.red_flags = agg.red_flags + 1
-        add_flag(mut t, TrafficFlag { time: stamp, ip: ip, host: host.clone(), path: path, kind: kind, severity: sev, detail: who.1.clone() })
+        if red { agg.red_flags = agg.red_flags + 1 } else { agg.probes = agg.probes + 1 }
+        add_flag(mut t, TrafficFlag { time: stamp, ip: ip, host: host.clone(), path: path, kind: kind, severity: sev, detail: who.1.clone(), red: red })
     }
     t.today.hosts.insert(host.clone(), agg)
     t.dirty = true
@@ -230,6 +277,7 @@ pub struct SiteTraffic {
     ai_bots: u64 = 0,
     errors: u64 = 0,
     red_flags: u64 = 0,
+    probes: u64 = 0,
     bytes: u64 = 0,
     days: Vec<TrafficPoint> = [],
     top_paths: Vec<Count> = [],
@@ -297,6 +345,7 @@ pub fn traffic_view(cfg: Config, f: Fleet, days: u64, now: i64) -> TrafficView n
             s.ai_bots = s.ai_bots + a.ai_bots
             s.errors = s.errors + a.errors
             s.red_flags = s.red_flags + a.red_flags
+            s.probes = s.probes + a.probes
             s.bytes = s.bytes + a.bytes
             s.days.push(TrafficPoint { day: day.clone(), hits: a.hits, visitors: a.visitors, bots: a.bots, ai_bots: a.ai_bots, errors: a.errors, red_flags: a.red_flags })
             v.sites[k] = s
@@ -313,8 +362,14 @@ pub fn traffic_view(cfg: Config, f: Fleet, days: u64, now: i64) -> TrafficView n
     v.sites.sort_by(|a, b| b.hits.cmp(a.hits))
     let cut = iso_ms(now - DAY_NS * days.to_i64())
     let flags = load_flags(cfg)
-    let n = flags.len()
-    while n > 0 && v.flags.len() < 100 { n = n - 1; if flags[n].time >= cut { v.flags.push(flags[n].clone()) } }
+    flags.sort_by(|a, b| b.time.cmp(a.time))
+    let red: u64 = 0
+    let grey: u64 = 0
+    for x in flags {
+        if x.time < cut { continue }
+        if x.red { red = red + 1 } else { grey = grey + 1 }
+        if (if x.red { red } else { grey }) <= 60 { v.flags.push(x.clone()) }
+    }
     v
 }
 
@@ -334,13 +389,23 @@ test "traffic lines are counted and flagged" {
         assert a.hits == 3
         assert a.visitors == 1
         assert a.ai_bots == 1
-        assert a.red_flags == 2
+        assert a.red_flags == 1
+        assert a.probes == 1
+        // The same scanner on another site is still one entry; it keeps its worst find.
+        let _ = traffic_line(cfg, mut t, go.replace("a.example", "b.example").replace("URI", "/.git/config"), 0)
+        let _ = traffic_line(cfg, mut t, mk.replace("HOST", "a.example").replace("UA", "GPTBot/1").replace("CT", "text/plain").replace("URI", "/.env"), 0)
+        assert t.flags.len() == 2
+        assert t.flags[0].count == 3 && t.flags[0].kind == "trap" && t.flags[0].hosts.len() == 3
+        assert t.flags[1].red && t.flags[1].count == 2
+        let n: u64 = 0
+        while n < 700 { add_flag(mut t, TrafficFlag { time: "2033-05-18T00:00:00Z", ip: "10.0.${n / 250}.${n % 250}", kind: "probe" }); n = n + 1 }
+        assert t.flags.len() <= MAX_FLAGS && t.flags[0].red
         assert classify_ua("Mozilla/5.0 (compatible; Googlebot/2.1)").0 == 1
         assert is_injection("/search?q=1%20union%20select%20x")
         for bad in ["/x?q=1%27+OR+1%3D1", "/x?f=..%2F..%2Fetc", "/x?a=%253Cscript%253E", "/x?a=%24%7Bjndi:ldap"] { assert is_injection(bad) }
         for fine in ["/search?q=credit+union+selection", "/a%20b?x=100%", "/p?name=o%27orly"] { assert !is_injection(fine) }
         assert traffic_line(cfg, mut t, go.replace("Mozilla Firefox", "Periods/1.0").replace("URI", "/"), 0).is_none()
-        assert (t.today.hosts.lookup("a.example") ?? HostDay {}).hits == 3
+        assert (t.today.hosts.lookup("a.example") ?? HostDay {}).hits == 4
         assert !is_probe_path("/index.html")
     }
 }

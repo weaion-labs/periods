@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { formatBytes, formatCount, formatDayTime } from '../lib/format'
-import type { SiteCounts, SiteTraffic, TrafficView as Traffic } from '../types/periods'
+import type { SiteCounts, SiteTraffic, TrafficFlag, TrafficView as Traffic } from '../types/periods'
 
 const RANGES = [
   { days: 1, label: 'Today' },
@@ -13,9 +13,9 @@ const RANGES = [
 const FLAG_LABELS: Record<string, string> = {
   trap: 'Fell for a trap',
   exposed: 'Secret file was readable',
-  probe: 'Looked for secret files',
-  injection: 'Attack string in the URL',
-  'high volume': 'Over 2,000 hits from one address',
+  probe: 'Looked for weak spots',
+  injection: 'Tried attack links',
+  'high volume': 'Over 10,000 hits from one address',
 }
 
 const COLUMNS: Array<{ key: keyof SiteCounts; label: string }> = [
@@ -75,6 +75,10 @@ export function TrafficView({ selectedGroup, onSelectMonitor }: { selectedGroup?
     .sort((a, b) => b[sort] - a[sort] || a.host.localeCompare(b.host))
   const sum = (k: keyof SiteCounts) => sites.reduce((n, s) => n + s[k], 0)
   const top = Math.max(1, ...sites.map((s) => s.hits))
+  const shown = new Set(sites.map((s) => s.host))
+  const flags = data.flags.filter((f) => f.hosts.some((h) => shown.has(h)))
+  const red = flags.filter((f) => f.red)
+  const scanners = flags.filter((f) => !f.red)
 
   return (
     <div className="space-y-6 animate-pop-in">
@@ -137,33 +141,65 @@ export function TrafficView({ selectedGroup, onSelectMonitor }: { selectedGroup?
           </div>
         </section>
 
-        <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Red flags">
-          <div className="px-5 py-3 border-b-[1.5px] border-[var(--line)] bg-[var(--paper-dim)] font-display text-[13px]">Latest red flags</div>
-          {data.flags.length === 0 ? (
-            <p className="px-5 py-8 text-center text-[13px] text-[var(--ink-3)]">Nothing suspicious.</p>
-          ) : (
-            <div className="divide-y divide-[var(--rule-soft)] max-h-[560px] overflow-y-auto">
-              {data.flags.slice(0, 80).map((f, i) => (
-                <div key={i} className="px-5 py-2.5 text-[12.5px]">
-                  <div className="flex items-center gap-2.5">
-                    <span
-                      className="seed"
-                      style={{ backgroundColor: f.severity === 'high' || f.severity === 'critical' ? 'var(--seed-tangerine)' : f.severity === 'medium' ? 'var(--seed-sun)' : 'var(--seed-paused)' }}
-                    />
-                    <span className="font-semibold truncate">{FLAG_LABELS[f.kind] || f.kind}{f.detail ? `, ${f.detail}` : ''}</span>
-                  </div>
-                  <div className="mt-1 pl-5 font-mono-tech text-[11px] text-[var(--ink-3)] break-all">
-                    {f.host}
-                    {f.path}
-                  </div>
-                  <div className="mt-0.5 pl-5 font-mono-tech text-[11px] text-[var(--ink-3)]">
-                    {f.ip} / {formatDayTime(f.time)}
-                  </div>
-                </div>
-              ))}
+        <div className="space-y-7">
+          <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Red flags">
+            <div className="px-5 py-3 border-b-[1.5px] border-[var(--line)] bg-[var(--paper-dim)] font-display text-[13px]">Red flags</div>
+            {red.length === 0 ? (
+              <p className="px-5 py-6 text-[13px] text-[var(--ink-3)]">Nothing needs you.</p>
+            ) : (
+              <div className="divide-y divide-[var(--rule-soft)] max-h-[360px] overflow-y-auto">
+                {red.map((f, i) => (
+                  <FlagRow key={i} f={f} />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Scanners">
+            <div className="px-5 py-3 border-b-[1.5px] border-[var(--line)] bg-[var(--paper-dim)] flex items-baseline justify-between gap-3">
+              <span className="font-display text-[13px]">Scanners</span>
+              <span className="text-[12px] text-[var(--ink-3)]">{plural(sum('probes'), 'try', 'tries')}</span>
             </div>
-          )}
-        </section>
+            {scanners.length === 0 ? (
+              <p className="px-5 py-6 text-[13px] text-[var(--ink-3)]">None seen.</p>
+            ) : (
+              <>
+                <p className="px-5 pt-3 text-[12px] text-[var(--ink-3)]">Bots looking for a way in. Normal, and nothing to do.</p>
+                <div className="divide-y divide-[var(--rule-soft)] max-h-[480px] overflow-y-auto">
+                  {scanners.map((f, i) => (
+                    <FlagRow key={i} f={f} />
+                  ))}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function plural(n: number, one: string, many: string) {
+  return `${formatCount(n)} ${n === 1 ? one : many}`
+}
+
+function FlagRow({ f }: { f: TrafficFlag }) {
+  return (
+    <div className="px-5 py-2.5 text-[12.5px]">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className={`font-semibold min-w-0 truncate ${f.red ? 'text-[var(--danger)]' : ''}`}>{FLAG_LABELS[f.kind] || f.kind}</span>
+        <span className="shrink-0 text-[12px] text-[var(--ink-3)]">
+          {f.red ? plural(f.count, 'time', 'times') : plural(f.count, 'try', 'tries')}
+          {f.hosts.length > 1 ? `, ${f.hosts.length} sites` : ''}
+        </span>
+      </div>
+      <div className="mt-0.5 font-mono-tech text-[11px] text-[var(--ink-3)] break-all">
+        {f.host}
+        {f.path}
+      </div>
+      <div className="mt-0.5 font-mono-tech text-[11px] text-[var(--ink-3)]">
+        {f.ip}
+        {f.detail ? `, ${f.detail}` : ''}, {formatDayTime(f.time)}
       </div>
     </div>
   )
@@ -207,6 +243,7 @@ function SiteRow({
             </span>
           ))}
           <span>{formatBytes(s.bytes)}</span>
+          {s.probes > 0 && <span>{plural(s.probes, 'scanner try', 'scanner tries')}</span>}
         </div>
       </button>
 

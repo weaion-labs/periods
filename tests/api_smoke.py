@@ -67,6 +67,9 @@ for p in ["overview", "monitors", "incidents", "alerts", "alerts/providers", "ma
     ok(f"{p} is JSON", s == 200 and isinstance(d, (dict, list)), str(d)[:200])
 ok("rss", call("GET", "/api/v1/feed.rss", cookie=C)[1].startswith("<?xml"))
 
+s, d, _ = call("GET", "/api/v1/ready")
+ok("ready needs no login", s in (200, 503) and set(d) <= {"status", "error"}, f"{s} {d}")
+
 # monitors
 s, m, _ = call("POST", "/api/v1/monitors", {"name": "Tëst \"q\"", "group": "Tmp", "type": "http", "url": BASE + "/api/v1/health", "interval": "1h", "timeout": "5s", "conditions": ["[STATUS] == 200"], "headers": {"Authorization": "Bearer sekrit"}, "tags": ["a"], "paused": False, "dns": None}, C)
 ok("create", s == 201, str(m))

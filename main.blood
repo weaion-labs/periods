@@ -364,7 +364,7 @@ pub fn unit_text(mode: str, bin: str, cfg_abs: str, state_abs: str, kind: str) -
     let base = std.path.parent(cfg_abs) ?? "."
     let run = if kind == "honey" { "honey --config ${cfg_abs}" } else if kind == "web" { "web --config ${cfg_abs} --bind 127.0.0.1:8787 --auth password" } else { "run-loop --config ${cfg_abs}" }
     if kind == "web" { s.push("EnvironmentFile=${base}/web.env\n") }
-    s.push("ExecStart=${bin} ${run}\nRestart=always\nRestartSec=5\nNoNewPrivileges=yes\n")
+    s.push("ExecStart=${bin} ${run}\nRestart=always\nRestartSec=5\nNoNewPrivileges=yes\nMemoryMax=${if kind == "honey" { "128M" } else { "400M" }}\n")
     if mode == "system" { s.push("PrivateTmp=yes\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths=${state_abs} ${base}\n") }
     s.push("\n[Install]\nWantedBy=${if mode == "system" { "multi-user.target" } else { "default.target" }}\n")
     s
