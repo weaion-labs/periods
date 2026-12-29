@@ -235,20 +235,20 @@ root from hiding. To leave a kind out, add it to `watch.skip` in `periods.yaml`.
 
 ## How light is it
 
-Measured for 24 hours on a small 6 core server with 19 monitors, most checked once a minute. A test
-opened 900 pages every hour.
+Measured for about 2 hours after a fresh start on a small 6 core server with 18 monitors, most
+checked once a minute.
 
-| | After 24 hours |
+| | After about 2 hours |
 | --- | --- |
-| Memory, dashboard and checks | 71 MB |
-| Memory, security watcher | 8 MB |
-| Memory, fake SSH port | 12 MB |
-| CPU, all together | about 11% of one core (dashboard peak 27%) |
-| Data on disk | 2 to 6 MB, trimmed by itself |
+| Memory, dashboard and checks | 14 MB (peak 14 MB) |
+| Memory, security watcher | 5.5 MB (peak 5.5 MB) |
+| Memory, fake SSH port | not running |
+| CPU, all together | about 11% of one core (dashboard about 10%, watcher about 1%) |
+| Data on disk | 2.3 MB, trimmed by itself |
+| Anonymous huge pages | 0 |
 
-A dashboard that just started uses about 20 MB. Most of the rest is Linux handing out memory in 2 MB
-blocks (transparent huge pages set to `always`). systemd restarts the dashboard if it ever passes
-400 MB. Fewer checks per minute means less CPU, because each web check starts `curl`.
+systemd restarts the dashboard if it ever passes 400 MB. Fewer checks per minute means less CPU,
+because each web check starts `curl`.
 
 ## How it protects itself
 
