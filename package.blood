@@ -2,6 +2,6 @@ Package {
     name: "periods"
     version: "0.1.0"
     entry: "periods.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["prctl"] }
     deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "regex", source: .Blood }]
 }

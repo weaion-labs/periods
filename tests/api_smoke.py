@@ -82,6 +82,10 @@ ok("fake login", "new password" in call("POST", "/internal/login", f"user=portal
 ok("fake password opens nothing real", call("POST", "/api/v1/auth/login", {"password": pw})[0] == 401)
 ok("fake key opens nothing real", call("GET", "/api/v1/overview", headers={"Authorization": "Bearer " + key})[0] == 401)
 
+ok("attackers are listed", isinstance(call("GET", "/api/v1/security", cookie=C)[1].get("attackers"), list))
+ok("unknown attacker", call("GET", "/api/v1/security/attacker?ip=192.0.2.1", cookie=C)[0] == 404)
+ok("attacker page needs a login", call("GET", "/api/v1/security/attacker?ip=192.0.2.1")[0] == 401)
+
 # monitors
 s, m, _ = call("POST", "/api/v1/monitors", {"name": "Tëst \"q\"", "group": "Tmp", "type": "http", "url": BASE + "/api/v1/health", "interval": "1h", "timeout": "5s", "conditions": ["[STATUS] == 200"], "headers": {"Authorization": "Bearer sekrit"}, "tags": ["a"], "paused": False, "dns": None}, C)
 ok("create", s == 201, str(m))

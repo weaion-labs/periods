@@ -19,6 +19,8 @@
 | **Uptime** | HTTP, TCP, TLS, DNS and WebSocket checks, sorted into categories, with incidents and 90 days of history. A slow site shows as slow, not down. |
 | **Traffic** | Hits, visitors, bots, AI bots and errors for every site, read from your Caddy log. No tracking script. |
 | **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
+| **Attackers** | A short list of addresses that tried more than one way in or used a fake key, with what each one did. Everyone else stays a number. |
+| **Certificates** | One message when HTTPS certificates have 10 days left, and again at 3. |
 | **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. |
 | **Traps** | Fake SSH ports and fake pages like `/.env`. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
 | **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |

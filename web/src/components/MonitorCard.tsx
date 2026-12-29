@@ -65,7 +65,7 @@ export function MonitorCard({ monitor, flashing, onSelect, onTrigger }: MonitorC
             {monitor.latest?.protocol || monitor.config.type}
           </span>
           {certDays !== undefined && certDays > 0 && (
-            <span className="hidden sm:inline font-mono-tech text-[10px] uppercase text-[var(--ink-3)]">
+            <span className={certDays <= 10 ? 'font-mono-tech text-[10px] uppercase font-semibold text-[var(--danger)]' : 'hidden sm:inline font-mono-tech text-[10px] uppercase text-[var(--ink-3)]'}>
               tls {Math.round(certDays)}d
             </span>
           )}

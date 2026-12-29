@@ -1,0 +1,96 @@
+namespace periods
+
+// Warns before an HTTPS certificate runs out. The checks already see every certificate, so this
+// only reads what they saved. Renewal normally happens well before, so a warning means it is stuck.
+
+pub const CERT_WARN: f64 = 10.0
+pub const CERT_URGENT: f64 = 3.0
+
+pub struct Cert { id: str, name: str, days: f64 }
+
+pub fn cert_level(days: f64) -> u64 { if days <= CERT_URGENT { 2 } else if days <= CERT_WARN { 1 } else { 0 } }
+
+/// The ones to warn about now: once at ten days, once more at three. `told` keeps what was sent.
+pub fn due_certs(list: Vec<Cert>, told: Map<str, u64>) -> (Vec<Cert>, Map<str, u64>) {
+    let out = Vec.new<Cert>()
+    let next: Map<str, u64> = Map.new()
+    for c in list {
+        let level = cert_level(c.days)
+        if level == 0 { continue }
+        if level > (told.lookup(c.id) ?? 0) { out.push(c.clone()) }
+        next.insert(c.id.clone(), level)
+    }
+    out.sort_by(|a, b| (a.days * 10.0).to_i64().cmp((b.days * 10.0).to_i64()))
+    (out, next)
+}
+
+pub fn days_text(d: f64) -> str {
+    if d <= 0.0 { return "ended" }
+    let n = d.to_u64()
+    if n == 0 { "ends today" } else if n == 1 { "1 day left" } else { "${n} days left" }
+}
+
+pub fn cert_notice(due: Vec<Cert>) -> Notice {
+    let body = "The certificate should have renewed by now, so check the renewal.\n"
+    let i: u64 = 0
+    for c in due { if i < 20 { body.push("- ${c.name}: ${days_text(c.days)}\n") }; i = i + 1 }
+    if i > 20 { body.push("and ${i - 20} more\n") }
+    let title = if due.len() == 1 { "Periods: certificate of ${due[0].name}, ${days_text(due[0].days)}" } else { "Periods: ${due.len()} certificates end soon" }
+    Notice { event: "triggered", title: title, message: body, name: "Certificates", severity: if due[0].days <= CERT_URGENT { "critical" } else { "high" } }
+}
+
+/// Certificates as the checks last saw them, minus monitors with a certificate rule of their own.
+pub fn seen_certs(root: str, f: Fleet, now: i64) -> Vec<Cert> needs { std.sys.Fs } {
+    let out = Vec.new<Cert>()
+    for m in f.monitors {
+        let own = false
+        for c in m.conditions { if c.contains("CERTIFICATE_EXPIRATION") { own = true } }
+        if own || m.paused || in_maintenance(f, m, now) { continue }
+        let v = load_view(root, m.id).meta
+        if v.cert_days == 0.0 { continue }
+        let at = rfc_ns(v.ts) ?? continue
+        // An old answer says nothing about today.
+        if now - at > DAY_NS * 2 { continue }
+        out.push(Cert { id: m.id.clone(), name: m.name.clone(), days: v.cert_days })
+    }
+    out
+}
+
+pub fn check_certs(root: str, f: Fleet) needs { Io } {
+    let now = now_ns()
+    let path = "${root}/certs.json"
+    let before = read_or(path, "{}")
+    let told = try { std.json.decode<Map<str, u64>>(before)? } catch { _ => Map.new() }
+    let got = due_certs(seen_certs(root, f, now), told)
+    if got.0.len() > 0 {
+        let n = cert_notice(got.0)
+        let sent = false
+        for p in f.providers {
+            if !p.enabled || !p.default { continue }
+            let r = send_notice(root, p, n)
+            if r.1.is_empty() { sent = true }
+            save_alert_event(root, AlertEvent { id: rand_hex(8), monitor_id: "certificates", monitor_name: "Certificates", provider_id: p.id.clone(), provider_type: p.type.clone(), event_type: "triggered", success: r.1.is_empty(), status_code: r.0, message: "${n.title}\n${n.message}", error: r.1.clone(), timestamp: iso_ms(now) }, now)
+        }
+        // Nothing went out, so try again next time.
+        if !sent { return }
+    }
+    let after = std.json.encode(got.1)
+    if after != before { let _ = save_json(path, after) }
+}
+
+test "certificates warn twice and in one message" {
+    let list: Vec<Cert> = [Cert { id: "a", name: "A", days: 9.6 }, Cert { id: "b", name: "B", days: 40.0 }, Cert { id: "c", name: "C", days: 2.5 }]
+    let one = due_certs(list, Map.new())
+    assert one.0.len() == 2 && one.0[0].id == "c"
+    let n = cert_notice(one.0)
+    assert n.title == "Periods: 2 certificates end soon" && n.severity == "critical"
+    assert n.message.contains("- A: 9 days left")
+    assert due_certs(list, one.1).0.len() == 0
+    let later = due_certs([Cert { id: "a", name: "A", days: 2.9 }], one.1)
+    assert later.0.len() == 1 && cert_notice(later.0).title == "Periods: certificate of A, 2 days left"
+    // Renewed, and stuck again months later.
+    let fixed = due_certs([Cert { id: "a", name: "A", days: 89.0 }], later.1)
+    assert fixed.0.len() == 0 && fixed.1.len() == 0
+    assert due_certs([Cert { id: "a", name: "A", days: 9.9 }], fixed.1).0.len() == 1
+    assert days_text(-1.0) == "ended"
+}

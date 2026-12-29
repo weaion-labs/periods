@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { formatCount, formatDayTime, formatRelativeTime } from '../lib/format'
+import { AttackersCard } from './AttackersCard'
 import type { SecurityCase, SecurityView as Security, Severity } from '../types/periods'
 
 const SEV_COLOR: Record<Severity, string> = {
@@ -97,52 +98,55 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-7 items-start">
-        <section className="xl:col-span-2 rule shadow-hard bg-[var(--paper-bright)]" aria-label="Cases">
-          <Head title="Cases">
-            {(['open', 'resolved'] as const).map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => setTab(t)}
-                className={`px-2.5 py-1 rule text-[11.5px] font-semibold cursor-pointer ${
-                  tab === t ? 'bg-[var(--tangerine)] text-[var(--on-accent)]' : 'bg-[var(--paper-bright)] text-[var(--ink-3)]'
-                }`}
-              >
-                {t === 'open' ? `Open ${open.length}` : `Resolved ${data.cases.length - open.length}`}
-              </button>
-            ))}
-            {open.length > 1 && tab === 'open' && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  if (window.confirm(`Resolve all ${open.length} open cases?`)) void act(() => api.resolveAllCases())
-                }}
-                className="btn !py-1 !px-2.5 !text-[11.5px]"
-              >
-                Resolve all
-              </button>
-            )}
-          </Head>
-          {list.length === 0 ? (
-            <p className="px-5 py-10 text-center text-[13px] text-[var(--ink-3)]">
-              {tab === 'open' ? 'No open cases. SSH bots and trap hits are only counted, they never open one.' : 'Nothing resolved yet.'}
-            </p>
-          ) : (
-            <div className="divide-y divide-[var(--rule-soft)]">
-              {list.map((c) => (
-                <CaseRow
-                  key={c.id}
-                  c={c}
-                  open={openId === c.id}
-                  busy={busy}
-                  onToggle={() => setOpenId((v) => (v === c.id ? null : c.id))}
-                  onAct={(a) => void act(() => api.setCase(c.id, a))}
-                />
+        <div className="xl:col-span-2 space-y-7">
+          <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Cases">
+            <Head title="Cases">
+              {(['open', 'resolved'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTab(t)}
+                  className={`px-2.5 py-1 rule text-[11.5px] font-semibold cursor-pointer ${
+                    tab === t ? 'bg-[var(--tangerine)] text-[var(--on-accent)]' : 'bg-[var(--paper-bright)] text-[var(--ink-3)]'
+                  }`}
+                >
+                  {t === 'open' ? `Open ${open.length}` : `Resolved ${data.cases.length - open.length}`}
+                </button>
               ))}
-            </div>
-          )}
-        </section>
+              {open.length > 1 && tab === 'open' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm(`Resolve all ${open.length} open cases?`)) void act(() => api.resolveAllCases())
+                  }}
+                  className="btn !py-1 !px-2.5 !text-[11.5px]"
+                >
+                  Resolve all
+                </button>
+              )}
+            </Head>
+            {list.length === 0 ? (
+              <p className="px-5 py-10 text-center text-[13px] text-[var(--ink-3)]">
+                {tab === 'open' ? 'No open cases. SSH bots and trap hits are only counted, they never open one.' : 'Nothing resolved yet.'}
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--rule-soft)]">
+                {list.map((c) => (
+                  <CaseRow
+                    key={c.id}
+                    c={c}
+                    open={openId === c.id}
+                    busy={busy}
+                    onToggle={() => setOpenId((v) => (v === c.id ? null : c.id))}
+                    onAct={(a) => void act(() => api.setCase(c.id, a))}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+          <AttackersCard list={data.attackers} />
+        </div>
 
         <div className="space-y-7">
           <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="SSH bots per day">

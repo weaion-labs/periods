@@ -6,6 +6,8 @@ pub struct Engine {
     fleet: Fleet = Fleet {},
     stamp: str = "",
     next: Map<str, u64> = Map.new(),
+    /// The fixed moment of each monitor within its interval, so checks do not pile up.
+    slots: Map<str, u64> = Map.new(),
     busy: Map<str, u64> = Map.new(),
     logins: Map<str, Vec<u64>> = Map.new(),
     writes: Map<str, Vec<u64>> = Map.new(),
@@ -26,6 +28,31 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000).
 
 pub fn fleet_of(h: view Hub) -> Fleet { h.m.with { mut e => e.fleet.clone() } }
 
+/// Monitors with the same interval share it evenly: 20 checks a minute run three seconds apart.
+pub fn plan_slots(f: Fleet) -> Map<str, u64> {
+    let total: Map<str, u64> = Map.new()
+    for m in f.monitors { if !m.paused { let k = "${duration_ms_or(m.interval, 30000)}"; total.insert(k.clone(), (total.lookup(k) ?? 0) + 1) } }
+    let used: Map<str, u64> = Map.new()
+    let out: Map<str, u64> = Map.new()
+    for m in f.monitors {
+        if m.paused { continue }
+        let gap = duration_ms_or(m.interval, 30000)
+        let i = used.lookup("${gap}") ?? 0
+        out.insert(m.id.clone(), gap * i / (total.lookup("${gap}") ?? 1))
+        used.insert("${gap}", i + 1)
+    }
+    out
+}
+
+/// The next run in this slot. Never sooner than a quarter interval, so moving to a new slot
+/// can't check twice in a row.
+pub fn next_slot(now: u64, gap: u64, slot: u64) -> u64 {
+    if gap == 0 { return now + 30000 }
+    let at = now - now % gap + slot % gap
+    while at < now + gap / 4 { at = at + gap }
+    at
+}
+
 /// Swaps in a new fleet and plans when each monitor runs next.
 pub fn adopt(mut e: Engine, f: Fleet, stamp: str, now: u64, last: Map<str, u64>) {
     let next: Map<str, u64> = Map.new()
@@ -41,6 +68,7 @@ pub fn adopt(mut e: Engine, f: Fleet, stamp: str, now: u64, last: Map<str, u64>)
     }
     e.fleet = f.clone()
     e.next = next
+    e.slots = plan_slots(f)
     e.stamp = stamp.clone()
 }
 
@@ -72,7 +100,7 @@ pub fn take_due(mut e: Engine, now: u64) -> Option<Job> {
         if m.paused || e.busy.contains(m.id) { continue }
         if (e.next.lookup(m.id) ?? 0) <= now {
             e.busy.insert(m.id.clone(), now)
-            e.next.insert(m.id.clone(), now + duration_ms_or(m.interval, 30000))
+            e.next.insert(m.id.clone(), next_slot(now, duration_ms_or(m.interval, 30000), e.slots.lookup(m.id) ?? 0))
             return .Some(Job { m: m.clone(), f: e.fleet.clone() })
         }
     }
@@ -130,6 +158,7 @@ pub fn janitor(h: view Hub) needs { Io } {
         pause_ms(1000)
         tick = tick + 1
         reload_if_changed(h)
+        if tick % 3600 == 90 { check_certs(h.root, fleet_of(h)) }
         if tick % 60 == 0 { let now = now_seconds(); h.m.with { mut e => sweep(mut e, now) } }
     }
 }
@@ -377,6 +406,7 @@ pub struct SecurityView {
     canaries: u64 = 0,
     baits: u64 = 0,
     watch: Vec<Count> = [],
+    attackers: Vec<Attacker> = [],
 }
 
 pub fn day_back(now: u64, n: i64) -> str { iso_ms((now.to_i64() - n * 86400) * 1000000000)[0..10].clone() }
@@ -397,8 +427,29 @@ pub fn security_view(cfg: Config, now: u64) -> SecurityView needs { std.sys.Fs }
     while i > 0 && v.logins.len() < 50 { i = i - 1; v.logins.push(st.logins[i].clone()) }
     let cs = try { std.json.decode<CanaryState>(read_or("${cfg.state_dir}/canaries.json", "{}"))? } catch { _ => CanaryState {} }
     v.canaries = cs.items.len()
+    v.attackers = attackers_view(cfg, st)
     v.baits = read_or("${cfg.state_dir}/baits.jsonl", "").lines().len()
     let known = if cfg.watch.enabled { load_known(cfg) } else { Map.new() }
     for k in WATCH_KINDS { if known.lookup(k.0) is .Some(m) { v.watch.push(Count { name: k.1.clone(), hits: m.len() }) } }
     v
+}
+
+test "checks are spread and never late" {
+    let f = Fleet {}
+    let i: u64 = 0
+    while i < 20 { f.monitors.push(Monitor { id: "m${i}", interval: "1m" }); i = i + 1 }
+    f.monitors.push(Monitor { id: "slow", interval: "5m" })
+    f.monitors.push(Monitor { id: "off", interval: "1m", paused: true })
+    let s = plan_slots(f)
+    assert s.len() == 21
+    assert (s.lookup("m1") ?? 0) == 3000 && (s.lookup("m19") ?? 0) == 57000 && (s.lookup("slow") ?? 9) == 0
+    // From any start: at most one and a quarter intervals to the slot, then exactly one.
+    i = 0
+    while i < 120 {
+        let now: u64 = 2000000000000 + i * 997
+        let a = next_slot(now, 60000, 57000)
+        assert a >= now + 15000 && a <= now + 75000 && a % 60000 == 57000
+        assert next_slot(a + 400, 60000, 57000) == a + 60000
+        i = i + 1
+    }
 }

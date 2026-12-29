@@ -45,7 +45,7 @@ pub struct CaddyReq { remote_ip: str = "", client_ip: str = "", host: str = "", 
 @derive(std.Json)
 pub struct CaddyLine { ts: Option<f64> = .None, request: Option<CaddyReq> = .None, status: u64 = 0, size: u64 = 0, resp_headers: Option<Map<str, Vec<str>>> = .None }
 
-pub struct Traffic { today: DayFile, flags: Vec<TrafficFlag>, dirty: bool, saved_at: u64 }
+pub struct Traffic { today: DayFile, flags: Vec<TrafficFlag>, dirty: bool, saved_at: u64, scans: Vec<Event> = [] }
 
 pub const AI_BOTS: Vec<(str, str)> = [("gptbot", "GPTBot"), ("chatgpt-user", "ChatGPT"), ("oai-searchbot", "OpenAI Search"), ("claudebot", "ClaudeBot"), ("claude-user", "Claude"), ("claude-searchbot", "Claude Search"), ("claude-web", "ClaudeBot"), ("anthropic-ai", "ClaudeBot"), ("perplexity", "Perplexity"), ("ccbot", "CCBot"), ("google-extended", "Google AI"), ("bytespider", "Bytespider"), ("amazonbot", "Amazonbot"), ("applebot-extended", "Apple AI"), ("meta-externalagent", "Meta AI"), ("cohere-ai", "Cohere"), ("diffbot", "Diffbot"), ("mistralai", "Mistral"), ("youbot", "YouBot"), ("deepseek", "DeepSeek")]
 
@@ -195,6 +195,8 @@ pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<
     else if is_injection(req.uri) { kind = "injection"; sev = "medium" }
     else if before + 1 == HIGH_VOLUME { kind = "high volume"; sev = "medium"; red = true }
     if !kind.is_empty() {
+        // Traps go out as events of their own. The rest only matters to the attacker list.
+        if kind != "trap" && kind != "high volume" && t.scans.len() < 5000 { t.scans.push(Event { kind: "scan", ip: ip.clone(), text: "${host}${path}${if who.1.is_empty() { "" } else { " (${who.1})" }}" }) }
         if red { agg.red_flags = agg.red_flags + 1 } else { agg.probes = agg.probes + 1 }
         add_flag(mut t, TrafficFlag { time: stamp, ip: ip, host: host.clone(), path: path, kind: kind, severity: sev, detail: who.1.clone(), red: red })
     }

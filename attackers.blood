@@ -1,0 +1,239 @@
+namespace periods
+
+// Who is more than noise. Hundreds of addresses try SSH every day, so an address only gets its own
+// page when it tries a second door, uses a fake key or gets in. Everyone else stays a number.
+
+pub const MAX_SUSPECTS: u64 = 1000
+pub const MAX_ATTACKERS: u64 = 50
+pub const MAX_STEPS: u64 = 20
+pub const ATTACKER_SECONDS: u64 = 2592000
+
+/// One thing an address did. Repeats within an hour are folded into one step.
+@derive(std.Json)
+pub struct Step { time: str = "", until: str = "", door: str = "", text: str = "", count: u64 = 1 }
+
+@derive(std.Json)
+pub struct Attacker {
+    ip: str = "",
+    first_seen: str = "",
+    last_seen: str = "",
+    doors: Vec<str> = [],
+    tries: u64 = 0,
+    fake_keys: u64 = 0,
+    got_in: bool = false,
+    /// Someone logged in over SSH from here before. Filled in when shown.
+    known: bool = false,
+    steps: Vec<Step> = [],
+}
+
+/// `suspects` have tried one door so far. They are forgotten after a day.
+pub struct Book { list: Vec<Attacker>, suspects: Map<str, Step>, dirty: bool, saved_at: u64 }
+
+pub fn door_of(kind: str) -> str {
+    if kind == "ssh_fail" { "ssh" } else if kind == "honey" { "fake_ssh" } else if kind == "trap" || kind == "scan" { "web" } else if kind == "bait" { "key" } else if kind == "ssh_ok" { "login" } else { "" }
+}
+
+pub fn serious(a: Attacker) -> bool { a.got_in || a.fake_keys > 0 }
+
+pub fn stamp_of(sec: u64) -> str { iso_ms(sec.to_i64() * 1000000000) }
+
+pub fn add_step(mut a: Attacker, s: Step, fold_from: str) {
+    if !a.doors.contains(s.door) { a.doors.push(s.door.clone()) }
+    a.last_seen = s.until.clone()
+    if s.door == "key" { a.fake_keys = a.fake_keys + 1 } else if s.door == "login" { a.got_in = true } else { a.tries = a.tries + s.count }
+    let i = a.steps.len()
+    while i > 0 {
+        i = i - 1
+        if a.steps[i].door != s.door { continue }
+        if a.steps[i].until < fold_from || s.door == "key" { break }
+        a.steps[i].count = a.steps[i].count + s.count
+        a.steps[i].until = s.until.clone()
+        a.steps[i].text = s.text.clone()
+        return
+    }
+    a.steps.push(s.clone())
+    if a.steps.len() <= MAX_STEPS { return }
+    // Hours of hammering must not push out the moment that matters.
+    let cut: u64 = 0
+    i = a.steps.len()
+    while i > 0 { i = i - 1; if a.steps[i].door != "key" && a.steps[i].door != "login" { cut = i } }
+    let keep = Vec.new<Step>()
+    i = 0
+    while i < a.steps.len() { if i != cut { keep.push(a.steps[i].clone()) }; i = i + 1 }
+    a.steps = keep
+}
+
+/// Drops the address that was quiet the longest, and serious ones only when nothing else is left.
+pub fn make_room(mut b: Book) {
+    while b.list.len() > MAX_ATTACKERS {
+        let cut: u64 = 0
+        let i: u64 = 1
+        while i < b.list.len() {
+            let s = serious(b.list[i])
+            let c = serious(b.list[cut])
+            if s == c && b.list[i].last_seen < b.list[cut].last_seen || !s && c { cut = i }
+            i = i + 1
+        }
+        let keep = Vec.new<Attacker>()
+        i = 0
+        while i < b.list.len() { if i != cut { keep.push(b.list[i].clone()) }; i = i + 1 }
+        b.list = keep
+    }
+}
+
+/// Halves a full list. Addresses that knocked only once go first.
+pub fn thin_suspects(mut b: Book) {
+    for once in [true, false] {
+        for ip in b.suspects.keys() {
+            if b.suspects.len() <= MAX_SUSPECTS / 2 { return }
+            if !once || (b.suspects.lookup(ip) ?? Step {}).count == 1 { let _ = b.suspects.remove(ip) }
+        }
+    }
+}
+
+pub fn note_event(mut b: Book, ev: Event, now: u64) {
+    let door = door_of(ev.kind)
+    if door.is_empty() || ev.ip.is_empty() || ev.quiet { return }
+    let ip = safe_token(ev.ip, 64)
+    let at = stamp_of(now)
+    let text = if door == "login" { "as ${safe_token(ev.user, 40)}" } else if door == "ssh" { "last as ${safe_token(ev.user, 40)}" } else { clip(one_line(ev.text), 200) }
+    let step = Step { time: at.clone(), until: at.clone(), door: door.clone(), text: text }
+    let hour = stamp_of(now - 3600)
+    let i: u64 = 0
+    while i < b.list.len() {
+        if b.list[i].ip == ip {
+            let a = b.list[i].clone()
+            add_step(mut a, step, hour)
+            b.list[i] = a
+            b.dirty = true
+            return
+        }
+        i = i + 1
+    }
+    let old = b.suspects.lookup(ip)
+    let page = door == "key"
+    if old is .Some(o) {
+        // A login after a typo or two is a person. After a row of failures it is worth a page.
+        if door == "login" { page = o.door == "ssh" && o.count >= 3 && o.until >= stamp_of(now - 600) } else if o.door != door { page = true }
+    }
+    if page {
+        let a = Attacker { ip: ip.clone(), first_seen: at.clone() }
+        if old is .Some(o) { a.first_seen = o.time.clone(); add_step(mut a, o, hour) }
+        add_step(mut a, step, hour)
+        let _ = b.suspects.remove(ip)
+        b.list.push(a)
+        make_room(mut b)
+        b.dirty = true
+        return
+    }
+    if door == "login" { if b.suspects.remove(ip).is_some() { b.dirty = true }; return }
+    if old is .Some(o) {
+        let s = o.clone()
+        s.count = s.count + 1
+        s.until = step.until.clone()
+        s.text = step.text.clone()
+        b.suspects.insert(ip, s)
+    } else {
+        if b.suspects.len() >= MAX_SUSPECTS { thin_suspects(mut b) }
+        b.suspects.insert(ip, step)
+    }
+    b.dirty = true
+}
+
+pub fn prune_book(mut b: Book, now: u64) {
+    let keep = Vec.new<Attacker>()
+    let cut = stamp_of(now - ATTACKER_SECONDS)
+    for a in b.list { if a.last_seen >= cut { keep.push(a.clone()) } }
+    if keep.len() != b.list.len() { b.list = keep; b.dirty = true }
+    let old = stamp_of(now - 86400)
+    for ip in b.suspects.keys() { if (b.suspects.lookup(ip) ?? Step {}).until < old { let _ = b.suspects.remove(ip); b.dirty = true } }
+}
+
+// ---------- files ----------
+
+pub fn attackers_file(cfg: Config) -> str { "${cfg.state_dir}/attackers.json" }
+
+pub fn load_attackers(cfg: Config) -> Vec<Attacker> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<Attacker>>(read_or(attackers_file(cfg), "[]"))? } catch { _ => [] }
+}
+
+pub fn book_open(cfg: Config) -> Book needs { std.sys.Fs } {
+    let s = try { std.json.decode<Map<str, Step>>(read_or("${cfg.state_dir}/suspects.json", "{}"))? } catch { _ => Map.new() }
+    Book { list: load_attackers(cfg), suspects: s, dirty: false, saved_at: 0 }
+}
+
+pub fn book_tick(cfg: Config, mut b: Book, events: Vec<Event>, now: u64) needs { std.sys.Fs } {
+    for ev in events { if !cfg.policy.allow_ips.contains(ev.ip) && !cfg.policy.suppress_ips.contains(ev.ip) { note_event(mut b, ev, now) } }
+    if now < b.saved_at + 30 { return }
+    b.saved_at = now
+    prune_book(mut b, now)
+    if !b.dirty { return }
+    if save_json(attackers_file(cfg), std.json.encode(b.list)) && save_json("${cfg.state_dir}/suspects.json", std.json.encode(b.suspects)) { b.dirty = false }
+}
+
+// ---------- views ----------
+
+/// Most serious first, then the most recent. Steps are left out; the page of one address has them.
+pub fn attackers_view(cfg: Config, st: State) -> Vec<Attacker> needs { std.sys.Fs } {
+    let out = Vec.new<Attacker>()
+    for a in load_attackers(cfg) { let x = a.clone(); x.steps = []; x.known = st.login_ips.contains(a.ip) && !a.got_in; out.push(x) }
+    out.sort_by(|a, b| "${if serious(b) { "1" } else { "0" }}${b.last_seen}".cmp("${if serious(a) { "1" } else { "0" }}${a.last_seen}"))
+    out
+}
+
+pub fn one_attacker(cfg: Config, ip: str) -> Option<Attacker> needs { std.sys.Fs } {
+    for a in load_attackers(cfg) { if a.ip == ip { return .Some(a.clone()) } }
+    .None
+}
+
+pub fn empty_book() -> Book { Book { list: [], suspects: Map.new(), dirty: false, saved_at: 0 } }
+
+test "bots stay a number, attackers get a page" {
+    let b = empty_book()
+    let t: u64 = 2000000000
+    let i: u64 = 0
+    // The same door again is still noise, and a flood of others does not push it out.
+    while i < 2 { note_event(mut b, Event { kind: "ssh_fail", ip: "10.1.99.1", user: "admin" }, t); i = i + 1 }
+    while i < 5000 { note_event(mut b, Event { kind: "ssh_fail", ip: "10.1.${i / 250}.${i % 250}", user: "root" }, t); i = i + 1 }
+    assert b.list.len() == 0
+    assert b.suspects.len() <= MAX_SUSPECTS && b.suspects.contains("10.1.99.1") && b.suspects.contains("10.1.19.249")
+    // A second door is not.
+    note_event(mut b, Event { kind: "scan", ip: "10.1.99.1", text: "a.example/.env (curl)" }, t + 9)
+    assert b.list.len() == 1 && b.list[0].doors.len() == 2 && b.list[0].tries == 3
+    assert b.list[0].steps[0].count == 2 && b.list[0].steps[0].text == "last as admin"
+    assert !b.suspects.contains("10.1.99.1")
+    // A fake key is enough on its own, even without a first door.
+    note_event(mut b, Event { kind: "bait", ip: "9.9.9.9", text: "Used at x" }, t + 10)
+    assert b.list.len() == 2 && b.list[1].fake_keys == 1
+    // Hours of hammering keep the list short and the fake key on it.
+    i = 0
+    while i < 60 { note_event(mut b, Event { kind: "ssh_fail", ip: "9.9.9.9", user: "root" }, t + 20 + i * 4000); i = i + 1 }
+    assert b.list[1].steps.len() == MAX_STEPS && b.list[1].steps[0].door == "key"
+    // A botnet on two doors can't push out the serious one.
+    i = 0
+    while i < 400 {
+        note_event(mut b, Event { kind: "honey", ip: "10.9.${i / 250}.${i % 250}", text: "port 22" }, t + 300000 + i)
+        note_event(mut b, Event { kind: "scan", ip: "10.9.${i / 250}.${i % 250}", text: "a.example/.env" }, t + 300000 + i)
+        i = i + 1
+    }
+    assert b.list.len() <= MAX_ATTACKERS
+    let found = false
+    for a in b.list { if a.ip == "9.9.9.9" { found = true } }
+    assert found
+    prune_book(mut b, t + 300000 + ATTACKER_SECONDS + 1000)
+    assert b.list.len() == 0 && b.suspects.len() == 0
+}
+
+test "only a login after a row of failures is an attacker" {
+    let t: u64 = 2000000000
+    let b = empty_book()
+    note_event(mut b, Event { kind: "ssh_fail", ip: "1.1.1.1", user: "sam" }, t)
+    note_event(mut b, Event { kind: "ssh_ok", ip: "1.1.1.1", user: "sam" }, t + 5)
+    note_event(mut b, Event { kind: "ssh_ok", ip: "2.2.2.2", user: "sam" }, t + 5)
+    note_event(mut b, Event { kind: "ssh_fail", ip: "3.3.3.3", user: "sam", quiet: true }, t + 5)
+    assert b.list.len() == 0 && b.suspects.len() == 0
+    let i: u64 = 0
+    while i < 3 { note_event(mut b, Event { kind: "ssh_fail", ip: "1.1.1.1", user: "sam" }, t + 10 + i); i = i + 1 }
+    note_event(mut b, Event { kind: "ssh_ok", ip: "1.1.1.1", user: "sam" }, t + 20)
+    assert b.list.len() == 1 && b.list[0].got_in && b.list[0].tries == 3
+}

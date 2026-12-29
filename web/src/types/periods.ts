@@ -349,6 +349,18 @@ export interface SecurityCase {
   recommended_next_steps: string[]
 }
 
+export interface Attacker {
+  ip: string
+  first_seen: string
+  last_seen: string
+  doors: string[]
+  tries: number
+  fake_keys: number
+  got_in: boolean
+  known: boolean
+  steps: Array<{ time: string; until: string; door: string; text: string; count: number }>
+}
+
 export interface SecurityView {
   host: string
   sentinel_ok: boolean
@@ -365,6 +377,7 @@ export interface SecurityView {
   canaries: number
   baits: number
   watch: Array<{ name: string; hits: number }>
+  attackers: Attacker[]
 }
 
 export interface SiteTraffic extends SiteCounts {

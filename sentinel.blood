@@ -498,6 +498,7 @@ pub fn cmd_run_loop(cfg0: Config, path: str, iterations: u64) -> u8 needs { App 
     if saved.is_empty() { cur.offsets = load_state(cfg).offset_by_source.clone() }
     let tr = traffic_open(cfg)
     let watch = watch_open(cfg)
+    let book = book_open(cfg)
     let stamp = file_stamp(path)
     let tick: u64 = 0
     let beat: u64 = 0
@@ -524,6 +525,9 @@ pub fn cmd_run_loop(cfg0: Config, path: str, iterations: u64) -> u8 needs { App 
         check_canaries(cfg, mut cur, mut events)
         traffic_tick(cfg, mut tr, mut cur, mut errs, mut events, now)
         watch_tick(cfg, mut watch, mut events, now)
+        for s in tr.scans { events.push(s.clone()) }
+        book_tick(cfg, mut book, events, now)
+        if tr.scans.len() > 0 { events = events.slice(0, events.len() - tr.scans.len()); tr.scans = [] }
         run_events(cfg, mut cur, events, now)
         watch_save(cfg, mut watch)
         trim_cursor(mut cur, now, cfg.alerts.dedup_window_seconds)

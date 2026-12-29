@@ -110,6 +110,15 @@ def security(root, now):
         "days": days,
         "logins": [{"time": iso(now - ago), "ip": ip, "user": "deploy", "fresh": ago == 3000} for ago, ip in ((90000, "192.0.2.77"), (9000, "192.0.2.77"), (3000, "198.51.100.24"))],
         "login_ips": ["192.0.2.77", "198.51.100.24"]})
+    def who(ip, ago, *steps, **more):
+        rows = [{"time": iso(now - a), "until": iso(now - a + 200), "door": d, "text": t, "count": n} for a, d, t, n in steps]
+        return {"ip": ip, "first_seen": rows[0]["time"], "last_seen": iso(now - ago), "doors": list(dict.fromkeys(r["door"] for r in rows)), "tries": sum(r["count"] for r in rows if r["door"] != "key"), "fake_keys": 0, "got_in": False, "steps": rows, **more}
+
+    put(f"{root}/var/attackers.json", [
+        who("203.0.113.201", 3800, (9400, "ssh", "last as root", 64), (7900, "web", "blog.example.net/wp-login.php (Go script)", 12), (3800, "key", "Used at candles.example.com/internal/ai/v1/models. Taken from candles.example.com/.env by 203.0.113.48.", 1), fake_keys=1),
+        who("198.51.100.140", 900, (5200, "fake_ssh", "port 2222 client SSH-2.0-Go", 3), (900, "ssh", "last as admin", 188)),
+        who("203.0.113.77", 15000, (16100, "web", "candles.example.com/.env (curl)", 41), (15000, "ssh", "last as ubuntu", 9)),
+    ])
     put(f"{root}/var/baits.jsonl", "".join(json.dumps({"token": f"{i:016x}", "time": iso(now - i * 7000)}) + "\n" for i in range(41)))
     put(f"{root}/var/watch.json", {k: {f"{k}{i}": "" for i in range(n)} for k, n in (("keys", 2), ("accounts", 4), ("ports", 3), ("jobs", 9), ("services", 14), ("settings", 2))})
     put(f"{root}/var/heartbeat.json", {"host": "demo", "time": iso(now), "last_run_seconds": int(now) + 86000, "errors": []})
@@ -153,8 +162,9 @@ def shoot(base, out):
             g.wait_for_timeout(1000)
             if name == "Security":
                 g.click("section[aria-label=Cases] button[aria-expanded] >> nth=0")
-                g.wait_for_timeout(300)
-            g.screenshot(path=f"{out}/{name.lower()}.png")
+                g.click("section[aria-label=Attackers] button[aria-expanded] >> nth=0")
+                g.wait_for_timeout(500)
+            g.screenshot(path=f"{out}/{name.lower()}.png", full_page=name == "Security")
         m = b.new_context(viewport={"width": 390, "height": 800}, device_scale_factor=2, storage_state=c.storage_state()).new_page()
         m.goto(base)
         m.wait_for_timeout(1500)

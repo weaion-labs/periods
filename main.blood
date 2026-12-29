@@ -248,7 +248,14 @@ pub fn print_usage() needs { std.sys.Stdio } {
 
 pub bundle App = { Io, std.sys.Env, std.os.Libc, std.tasks.Tasks }
 
+pub extern service Kernel { fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl" }
+
+/// Asks Linux not to round this process up to 2 MB memory blocks. With 40 mostly idle threads that
+/// tripled its memory. Only this process and what it starts are affected.
+pub fn small_pages() needs { Kernel } { let _ = Kernel.prctl(41, 1, 0, 0, 0) }
+
 pub fn main() -> u8 needs { Io, std.sys.Env, std.os.Libc } {
+    provide { Kernel } { small_pages() }
     provide { std.tasks.PoolTasks } { run_command() }
 }
 

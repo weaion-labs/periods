@@ -1,4 +1,5 @@
 import type {
+  Attacker,
   AlertEvent,
   AuthSession,
   AlertProviderInput,
@@ -153,6 +154,10 @@ export const api = {
 
   getSecurity(): Promise<SecurityView> {
     return request<SecurityView>('/api/v1/security')
+  },
+
+  getAttacker(ip: string): Promise<Attacker> {
+    return request<Attacker>(`/api/v1/security/attacker?ip=${ip}`)
   },
 
   setCase(id: string, action: 'resolve' | 'reopen'): Promise<{ changed: number }> {

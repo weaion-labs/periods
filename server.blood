@@ -381,6 +381,10 @@ pub fn read_route(h: view Hub, r: Req, p: str) -> Resp needs { Io } {
     }
     if p == "/api/v1/maintenance" { return ok_json(windows_json(f, now_ns())) }
     if p == "/api/v1/security" { return ok_json(std.json.encode(security_view(h.cfg, now_seconds()))) }
+    if p == "/api/v1/security/attacker" {
+        if one_attacker(h.cfg, query_value(r.query, "ip")) is .Some(a) { return ok_json(std.json.encode(a)) }
+        return err_json(404, "no such attacker")
+    }
     if p == "/api/v1/traffic" { return ok_json(std.json.encode(traffic_view(h.cfg, f, query_num(r.query, "days", 7, RETENTION_DAYS), now_ns()))) }
     if p == "/api/v1/config/yaml" { return Resp { ctype: "application/yaml; charset=utf-8", text: fleet_yaml(f, true), extra: "Content-Disposition: inline; filename=\"monitors.yaml\"\r\nX-Periods-Revision: ${fleet_revision(f)}\r\n" } }
     if p == "/api/v1/config/state" { return ok_json(config_state(h, f)) }
