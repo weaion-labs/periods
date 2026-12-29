@@ -119,6 +119,9 @@ def security(root, now):
         who("198.51.100.140", 900, (5200, "fake_ssh", "port 2222 client SSH-2.0-Go", 3), (900, "ssh", "last as admin", 188)),
         who("203.0.113.77", 15000, (16100, "web", "candles.example.com/.env (curl)", 41), (15000, "ssh", "last as ubuntu", 9)),
     ])
+    put(f"{root}/var/wants.json", {"day": iso(now)[:10],
+        "paths": {"/.env": 812, "/.git/config": 540, "/wp-login.php": 431, "/xmlrpc.php": 390, "/.env.production": 288, "/config.json": 160, "/.aws/credentials": 121, "/wp-config.php.bak": 77, "/backup.sql": 40, "/k.php": 22},
+        "names": {"root": 5120, "admin": 1904, "ubuntu": 822, "test": 610, "postgres": 344, "oracle": 208, "deploy": 160, "git": 96, "pi": 71, "minecraft": 18}})
     put(f"{root}/var/baits.jsonl", "".join(json.dumps({"token": f"{i:016x}", "time": iso(now - i * 7000)}) + "\n" for i in range(41)))
     put(f"{root}/var/watch.json", {k: {f"{k}{i}": "" for i in range(n)} for k, n in (("keys", 2), ("accounts", 4), ("ports", 3), ("jobs", 9), ("services", 14), ("settings", 2))})
     put(f"{root}/var/heartbeat.json", {"host": "demo", "time": iso(now), "last_run_seconds": int(now) + 86000, "errors": []})

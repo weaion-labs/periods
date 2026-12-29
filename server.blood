@@ -281,11 +281,10 @@ pub fn query_num(q: str, key: str, fallback: u64, max: u64) -> u64 {
 // ---------- routes ----------
 
 pub fn route(h: view Hub, r: Req) -> Resp needs { Io, std.os.Libc } {
+    if trap_call(h.cfg, r) { return trap_reply(h, r) }
     if !host_ok(h, r) { return err_json(403, "unknown host") }
     let p = r.path.clone()
     if !p.starts_with("/api/") {
-        if h.cfg.traps.enabled && p.starts_with(BAIT_ROOT) && !p.starts_with(LURE_PATH) { return bait_place(r, spot_bait(h, r)) }
-        if h.cfg.traps.enabled && (p.starts_with(LURE_PATH) || h.cfg.traps.paths.contains(p)) { return decoy(h, r) }
         if r.method != "GET" && r.method != "HEAD" { return err_json(405, "method not allowed") }
         if p == "/robots.txt" { return Resp { ctype: "text/plain; charset=utf-8", text: "User-agent: *\nDisallow: ${LURE_PATH}\nDisallow: /\n" } }
         if p == "/metrics" { return metrics(h, r) }
@@ -646,23 +645,6 @@ pub fn rss(h: view Hub, f: Fleet) -> Resp needs { std.sys.Fs } {
     Resp { ctype: "application/rss+xml; charset=utf-8", text: o }
 }
 
-/// A page made for bots. It looks ordinary; every visit is written down.
-pub fn decoy(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock } {
-    if !traffic_connected(h.cfg, now_ns()).0 {
-        append_log("${h.cfg.state_dir}/webtrap-events.jsonl", "webtrap host=${safe_token(target_host(r.head("host")), 100)} ip=${safe_token(r.ip, 64)} path=${safe_token(r.path, 120)} method=${safe_token(r.method, 10)} ua=${if r.head("user-agent").is_empty() { "none" } else { safe_token(r.head("user-agent"), 160) }} ts=${now_seconds()}\n")
-    }
-    let p = ascii_lower(r.path)
-    let html = "text/html; charset=utf-8"
-    if p.contains(".env") { return Resp { ctype: "text/plain; charset=utf-8", text: give_bait(h, r) } }
-    if p.contains("/.git") { return Resp { ctype: "text/plain; charset=utf-8", text: "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n" } }
-    if p.starts_with(LURE_PATH) {
-        let n = text_hash(p)
-        return Resp { ctype: html, text: "<!doctype html><title>Index of ${xml(p)}</title><h1>Index of ${xml(p)}</h1><hr><pre><a href=\"../\">../</a>\n<a href=\"${LURE_PATH}${n[0..6]}/\">archive-${n[0..6]}/</a>\n<a href=\"${LURE_PATH}${n[6..12]}/\">archive-${n[6..12]}/</a>\n<a href=\"${LURE_PATH}users-${n[12..16]}.csv\">users-${n[12..16]}.csv</a></pre><hr>" }
-    }
-    if p.contains("wp-") { return Resp { ctype: html, text: "<!doctype html><html lang=\"en-US\"><head><title>Log In &lsaquo; Portal &#8212; WordPress</title><meta name=\"robots\" content=\"noindex\"></head><body class=\"login\"><form name=\"loginform\" action=\"/wp-login.php\" method=\"post\"><label>Username or Email Address <input name=\"log\"></label><label>Password <input type=\"password\" name=\"pwd\"></label><input type=\"submit\" value=\"Log In\"></form></body></html>" } }
-    Resp { ctype: html, text: "<!doctype html><html><head><title>Sign in</title></head><body><form method=\"post\"><label>User <input name=\"user\"></label><label>Password <input type=\"password\" name=\"password\"></label><button>Sign in</button></form></body></html>" }
-}
-
 // ---------- static files ----------
 
 pub fn mime(name: str) -> str {
@@ -734,6 +716,14 @@ pub fn client(h: view Hub, fd: std.os.Fd) needs { Io, std.os.Libc } {
     let bad = Resp {}
     let r = try { read_request(fd)? } catch { e => { bad = e.clone(); Req { method: "" } } }
     if r.method.is_empty() { if !bad.text.contains("closed") { respond(fd, Req {}, bad) }; return }
+    if trap_call(h.cfg, r) {
+        // Bots can hold a few workers at most, never all of them.
+        let ok = h.m.with { mut e => if e.traps.busy >= TRAP_WORKERS { false } else { e.traps.busy = e.traps.busy + 1; true } }
+        if !ok { respond(fd, r, wall()); return }
+        respond(fd, r, trap_reply(h, r))
+        h.m.with { mut e => e.traps.busy = e.traps.busy - 1 }
+        return
+    }
     if r.path == "/api/v1/events" && r.method == "GET" {
         if !host_ok(h, r) || !same_origin(r) { respond(fd, r, err_json(403, "blocked")); return }
         if !signed_in(h, r) { respond(fd, r, err_json(401, "login required")); return }

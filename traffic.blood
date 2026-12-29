@@ -100,11 +100,6 @@ pub fn is_injection(uri: str) -> bool {
     uri.contains("%00")
 }
 
-pub fn is_trap(cfg: Config, host: str, path: str) -> bool {
-    if !cfg.traps.enabled || !cfg.traps.hosts.contains(host) { return false }
-    path.starts_with(BAIT_ROOT) || cfg.traps.paths.contains(path)
-}
-
 pub fn bump_key(mut m: Map<str, u64>, key: str, cap: u64) {
     if !key.is_empty() && (m.contains(key) || m.len() < cap) { m.insert(key.clone(), (m.lookup(key) ?? 0) + 1) }
 }
@@ -184,19 +179,19 @@ pub fn traffic_line(cfg: Config, mut t: Traffic, line: str, now: u64) -> Option<
     if is_trap(cfg, host, path) {
         kind = "trap"
         sev = "medium"
-        out = .Some(Event { kind: "trap", ip: ip.clone(), text: "${host}${path} (${if who.1.is_empty() { "browser" } else { who.1.clone() }})" })
+        out = .Some(Event { kind: "trap", ip: ip.clone(), user: path.clone(), text: "${host}${path} (${if who.1.is_empty() { "browser" } else { who.1.clone() }})" })
     } else if is_secret_file(path) && (p.status == 200 || p.status == 206) && p.size > 0 && p.resp_headers.is_some() && !ctype.contains("html") {
         // Single-page apps answer every path with their HTML page; that is not a leak.
         kind = "exposed"
         sev = "critical"
         red = true
         out = .Some(Event { kind: "exposed", text: "${host}${path} answered ${p.status} with ${p.size} bytes" })
-    } else if is_probe_path(path) { kind = "probe" }
+    } else if is_probe_path(path) || p.status == 404 && ascii_lower(path).ends_with(".php") { kind = "probe" }
     else if is_injection(req.uri) { kind = "injection"; sev = "medium" }
     else if before + 1 == HIGH_VOLUME { kind = "high volume"; sev = "medium"; red = true }
     if !kind.is_empty() {
         // Traps go out as events of their own. The rest only matters to the attacker list.
-        if kind != "trap" && kind != "high volume" && t.scans.len() < 5000 { t.scans.push(Event { kind: "scan", ip: ip.clone(), text: "${host}${path}${if who.1.is_empty() { "" } else { " (${who.1})" }}" }) }
+        if kind != "trap" && kind != "high volume" && t.scans.len() < 5000 { t.scans.push(Event { kind: "scan", ip: ip.clone(), user: path.clone(), text: "${host}${path}${if who.1.is_empty() { "" } else { " (${who.1})" }}" }) }
         if red { agg.red_flags = agg.red_flags + 1 } else { agg.probes = agg.probes + 1 }
         add_flag(mut t, TrafficFlag { time: stamp, ip: ip, host: host.clone(), path: path, kind: kind, severity: sev, detail: who.1.clone(), red: red })
     }

@@ -41,4 +41,7 @@ watch:
 traps:
   enabled: true
   paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]
+  # Sites that send only junk paths here. See "Traps for bots" in the README.
+  sites: []
+  # Sites that show the dashboard and should have traps too.
   hosts: []

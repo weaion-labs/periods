@@ -1,6 +1,6 @@
 namespace periods
 
-// Fake keys that report back. Every visitor of the fake `.env` gets different ones, so when a key
+// Fake keys that report back. Every visitor of a fake file gets different ones, so when a key
 // is used we know which visit it came from. The keys open nothing.
 
 /// Everything under this path on a trap site is fake.
@@ -49,8 +49,8 @@ pub fn bait_env(host: str, token: str) -> str {
     "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL=https://${host}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-${token[4..12]}\n\nADMIN_URL=https://${host}${BAIT_LOGIN}\nADMIN_USER=portal-admin\nADMIN_PASSWORD=Pt-${token}\n\nAI_BASE_URL=https://${host}${BAIT_AI}\nAI_API_KEY=sk-int-${token}\n\nMAIL_MAILER=smtp\n"
 }
 
-/// Hands out a fake `.env` and notes who took it.
-pub fn give_bait(h: view Hub, r: Req) -> str needs { std.sys.Fs, std.sys.Clock } {
+/// Makes the keys for this visitor and notes who took them. Returns (site, key).
+pub fn give_bait(h: view Hub, r: Req) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
     let host = safe_token(target_host(r.head("host")), 100)
     let stamp = iso_ms(now_ns())
     let t = bait_token(h.bait, r.ip, host, stamp[0..10])
@@ -62,7 +62,7 @@ pub fn give_bait(h: view Hub, r: Req) -> str needs { std.sys.Fs, std.sys.Clock }
         }
     }
     if first { append_log("${h.cfg.state_dir}/baits.jsonl", "${std.json.encode(BaitRec { token: t.clone(), time: stamp, ip: safe_token(r.ip, 64), host: host.clone(), path: safe_token(r.path, 120), agent: classify_ua(r.head("user-agent")).1 })}\n") }
-    bait_env(host, t)
+    (host, t)
 }
 
 pub fn bait_taker(cfg: Config, token: str) -> BaitRec needs { std.sys.Fs } {
@@ -96,6 +96,9 @@ pub fn bait_text(line: str) -> str {
 
 /// The fake places the keys lead to.
 pub fn bait_place(r: Req, ours: bool) -> Resp {
+    if r.path.starts_with("/internal/storage") {
+        return Resp { code: 403, ctype: "application/xml; charset=utf-8", text: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>${if ours { "AccountProblem" } else { "InvalidAccessKeyId" }}</Code><Message>${if ours { "There is a problem with your account. Contact support." } else { "The access key does not exist." }}</Message></Error>" }
+    }
     if r.path.starts_with("/internal/ai") {
         if !ours { return Resp { code: 401, text: "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}" } }
         if r.path == "${BAIT_AI}/models" { return Resp { text: "{\"object\":\"list\",\"data\":[{\"id\":\"portal-large\",\"object\":\"model\",\"owned_by\":\"portal\"},{\"id\":\"portal-small\",\"object\":\"model\",\"owned_by\":\"portal\"}]}" } }

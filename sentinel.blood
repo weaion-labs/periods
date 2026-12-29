@@ -133,7 +133,7 @@ pub fn parse_line(parser: str, line: str) -> Option<Event> {
         return .Some(Event { kind: "honey", ip: kv(t, "ip="), text: "port ${kv(t, "port=")} client ${kv(t, "client=")}" })
     }
     if parser == "webtrap" {
-        return .Some(Event { kind: "trap", ip: kv(t, "ip="), text: "${kv(t, "host=")}${kv(t, "path=")} ua ${kv(t, "ua=")}" })
+        return .Some(Event { kind: "trap", ip: kv(t, "ip="), user: kv(t, "path="), text: "${kv(t, "host=")}${kv(t, "path=")} ua ${kv(t, "ua=")}" })
     }
     if parser == "bait" { return .Some(Event { kind: "bait", ip: kv(t, "ip="), text: bait_text(t) }) }
     parse_sshd(t)

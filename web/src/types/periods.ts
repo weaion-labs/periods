@@ -373,7 +373,9 @@ export interface SecurityView {
   cases: SecurityCase[]
   logins: Array<{ time: string; ip: string; user: string; fresh: boolean }>
   honeyports: Array<{ name: string; port: number }>
-  trap_paths: string[]
+  trap_hosts: string[]
+  wanted_paths: Array<{ name: string; hits: number }>
+  wanted_names: Array<{ name: string; hits: number }>
   canaries: number
   baits: number
   watch: Array<{ name: string; hits: number }>

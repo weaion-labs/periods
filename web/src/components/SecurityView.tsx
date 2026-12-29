@@ -88,7 +88,7 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
         <Tile
           label="Caught in traps today"
           value={formatCount(caught)}
-          note={`${data.honeyports.length} fake port${data.honeyports.length === 1 ? '' : 's'}, ${data.trap_paths.length} fake pages`}
+          note={data.trap_hosts.length ? `Fake files on ${data.trap_hosts.length} site${data.trap_hosts.length === 1 ? '' : 's'}` : 'No traps set up'}
         />
         <Tile
           label="Last login"
@@ -174,6 +174,16 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
             )}
           </section>
 
+          {data.wanted_paths.length + data.wanted_names.length > 0 && (
+            <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="What bots want">
+              <Head title="What bots want" />
+              <div className="px-5 py-4 grid grid-cols-2 gap-x-5 text-[12.5px]">
+                <Wanted title="Files" list={data.wanted_paths} />
+                <Wanted title="SSH names" list={data.wanted_names} />
+              </div>
+            </section>
+          )}
+
           {data.watch.length > 0 && (
             <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Server watch">
               <Head title="Server watch" />
@@ -189,8 +199,8 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
           <section className="rule shadow-hard bg-[var(--paper-bright)]" aria-label="Traps">
             <Head title="Traps" />
             <div className="px-5 py-4 space-y-2.5 text-[12.5px]">
-              <Fact label="Fake SSH ports" value={data.honeyports.map((h) => h.port).join(', ') || 'none'} />
-              <Fact label="Fake pages" value={data.trap_paths.join('  ') || 'none'} />
+              <Fact label="Fake files on" value={data.trap_hosts.join('  ') || 'no site'} />
+              {data.honeyports.length > 0 && <Fact label="Fake SSH ports" value={data.honeyports.map((h) => h.port).join(', ')} />}
               <Fact label="Fake keys taken" value={data.baits ? formatCount(data.baits) : 'none yet'} />
               <Fact label="Tripwire files" value={data.canaries ? String(data.canaries) : 'none'} />
             </div>
@@ -218,6 +228,27 @@ function Head({ title, children }: { title: string; children?: React.ReactNode }
     <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-b-[1.5px] border-[var(--line)] bg-[var(--paper-dim)]">
       <h3 className="font-display text-[13px]">{title}</h3>
       {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
+    </div>
+  )
+}
+
+function Wanted({ title, list }: { title: string; list: Array<{ name: string; hits: number }> }) {
+  const max = Math.max(1, ...list.map((w) => w.hits))
+  return (
+    <div className="min-w-0">
+      <div className="font-semibold mb-2">{title}</div>
+      {list.length === 0 && <p className="text-[var(--ink-3)]">Nothing yet</p>}
+      <ol className="space-y-1.5">
+        {list.map((w) => (
+          <li key={w.name} title={`${w.name}, ${formatCount(w.hits)} times`}>
+            <div className="flex justify-between gap-2 font-mono-tech text-[11px]">
+              <span className="truncate">{w.name}</span>
+              <span className="text-[var(--ink-3)] shrink-0">{formatCount(w.hits)}</span>
+            </div>
+            <div className="h-[3px] mt-0.5 bg-[var(--pod-1)]" style={{ width: `${Math.max(4, (w.hits / max) * 100)}%` }} />
+          </li>
+        ))}
+      </ol>
     </div>
   )
 }

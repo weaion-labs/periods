@@ -26,8 +26,12 @@ pub struct Attacker {
     steps: Vec<Step> = [],
 }
 
+/// What bots ask for. Every new day halves the counts, so old fashions fade out.
+@derive(std.Json)
+pub struct Wants { day: str = "", paths: Map<str, u64> = Map.new(), names: Map<str, u64> = Map.new() }
+
 /// `suspects` have tried one door so far. They are forgotten after a day.
-pub struct Book { list: Vec<Attacker>, suspects: Map<str, Step>, dirty: bool, saved_at: u64 }
+pub struct Book { list: Vec<Attacker>, suspects: Map<str, Step>, wants: Wants, dirty: bool, saved_at: u64 }
 
 pub fn door_of(kind: str) -> str {
     if kind == "ssh_fail" { "ssh" } else if kind == "honey" { "fake_ssh" } else if kind == "trap" || kind == "scan" { "web" } else if kind == "bait" { "key" } else if kind == "ssh_ok" { "login" } else { "" }
@@ -89,6 +93,19 @@ pub fn thin_suspects(mut b: Book) {
             if !once || (b.suspects.lookup(ip) ?? Step {}).count == 1 { let _ = b.suspects.remove(ip) }
         }
     }
+}
+
+pub fn halve(m: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for k in m.keys() { let n = (m.lookup(k) ?? 0) / 2; if n > 0 { out.insert(k.clone(), n) } }
+    out
+}
+
+pub fn note_want(mut w: Wants, ev: Event, day: str) {
+    if ev.quiet || ev.user.is_empty() { return }
+    if w.day != day { w.day = day.clone(); w.paths = halve(w.paths); w.names = halve(w.names) }
+    if ev.kind == "ssh_fail" { bump_key(mut w.names, safe_token(ev.user, 32), 300) }
+    else if ev.kind == "trap" || ev.kind == "scan" { bump_key(mut w.paths, clip(one_line(ev.user), 80), 300) }
 }
 
 pub fn note_event(mut b: Book, ev: Event, now: u64) {
@@ -157,17 +174,25 @@ pub fn load_attackers(cfg: Config) -> Vec<Attacker> needs { std.sys.Fs } {
     try { std.json.decode<Vec<Attacker>>(read_or(attackers_file(cfg), "[]"))? } catch { _ => [] }
 }
 
+pub fn load_wants(cfg: Config) -> Wants needs { std.sys.Fs } { try { std.json.decode<Wants>(read_or("${cfg.state_dir}/wants.json", "{}"))? } catch { _ => Wants {} } }
+
 pub fn book_open(cfg: Config) -> Book needs { std.sys.Fs } {
     let s = try { std.json.decode<Map<str, Step>>(read_or("${cfg.state_dir}/suspects.json", "{}"))? } catch { _ => Map.new() }
-    Book { list: load_attackers(cfg), suspects: s, dirty: false, saved_at: 0 }
+    Book { list: load_attackers(cfg), suspects: s, wants: load_wants(cfg), dirty: false, saved_at: 0 }
 }
 
 pub fn book_tick(cfg: Config, mut b: Book, events: Vec<Event>, now: u64) needs { std.sys.Fs } {
-    for ev in events { if !cfg.policy.allow_ips.contains(ev.ip) && !cfg.policy.suppress_ips.contains(ev.ip) { note_event(mut b, ev, now) } }
+    let day = stamp_of(now)[0..10].clone()
+    for ev in events {
+        if cfg.policy.allow_ips.contains(ev.ip) || cfg.policy.suppress_ips.contains(ev.ip) { continue }
+        note_event(mut b, ev, now)
+        note_want(mut b.wants, ev, day)
+    }
     if now < b.saved_at + 30 { return }
     b.saved_at = now
     prune_book(mut b, now)
     if !b.dirty { return }
+    let _ = save_json("${cfg.state_dir}/wants.json", std.json.encode(b.wants))
     if save_json(attackers_file(cfg), std.json.encode(b.list)) && save_json("${cfg.state_dir}/suspects.json", std.json.encode(b.suspects)) { b.dirty = false }
 }
 
@@ -186,7 +211,7 @@ pub fn one_attacker(cfg: Config, ip: str) -> Option<Attacker> needs { std.sys.Fs
     .None
 }
 
-pub fn empty_book() -> Book { Book { list: [], suspects: Map.new(), dirty: false, saved_at: 0 } }
+pub fn empty_book() -> Book { Book { list: [], suspects: Map.new(), wants: Wants {}, dirty: false, saved_at: 0 } }
 
 test "bots stay a number, attackers get a page" {
     let b = empty_book()
@@ -236,4 +261,15 @@ test "only a login after a row of failures is an attacker" {
     while i < 3 { note_event(mut b, Event { kind: "ssh_fail", ip: "1.1.1.1", user: "sam" }, t + 10 + i); i = i + 1 }
     note_event(mut b, Event { kind: "ssh_ok", ip: "1.1.1.1", user: "sam" }, t + 20)
     assert b.list.len() == 1 && b.list[0].got_in && b.list[0].tries == 3
+}
+
+test "wishes are counted and fade" {
+    let w = Wants {}
+    let i: u64 = 0
+    while i < 4 { note_want(mut w, Event { kind: "scan", ip: "1.1.1.1", user: "/.env" }, "2033-05-18"); i = i + 1 }
+    note_want(mut w, Event { kind: "ssh_fail", ip: "1.1.1.1", user: "root" }, "2033-05-18")
+    note_want(mut w, Event { kind: "ssh_ok", ip: "1.1.1.1", user: "sam" }, "2033-05-18")
+    assert (w.paths.lookup("/.env") ?? 0) == 4 && w.names.len() == 1
+    note_want(mut w, Event { kind: "scan", ip: "1.1.1.1", user: "/x.php" }, "2033-05-19")
+    assert (w.paths.lookup("/.env") ?? 0) == 2 && w.names.len() == 0
 }

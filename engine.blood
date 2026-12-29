@@ -16,6 +16,7 @@ pub struct Engine {
     /// Fake keys handed out since the start, and how often each was tried.
     baits: Map<str, u64> = Map.new(),
     bait_uses: Map<str, Vec<u64>> = Map.new(),
+    traps: TrapBook = TrapBook {},
     started: str = "",
 }
 
@@ -402,7 +403,9 @@ pub struct SecurityView {
     cases: Vec<Case> = [],
     logins: Vec<LoginRec> = [],
     honeyports: Vec<HoneyCfg> = [],
-    trap_paths: Vec<str> = [],
+    trap_hosts: Vec<str> = [],
+    wanted_paths: Vec<Count> = [],
+    wanted_names: Vec<Count> = [],
     canaries: u64 = 0,
     baits: u64 = 0,
     watch: Vec<Count> = [],
@@ -415,7 +418,10 @@ pub fn security_view(cfg: Config, now: u64) -> SecurityView needs { std.sys.Fs }
     let st = load_state(cfg)
     let hb = sentinel_beat(cfg, now)
     let v = SecurityView { host: cfg.host.clone(), sentinel_ok: hb.0, last_seen: hb.1.time.clone(), errors: hb.1.errors.clone(), days: st.days.clone(), honeyports: cfg.honeyports.clone() }
-    if cfg.traps.enabled { v.trap_paths = cfg.traps.paths.clone() }
+    if cfg.traps.enabled { v.trap_hosts = cfg.traps.hosts.clone(); for s in cfg.traps.sites { v.trap_hosts.push(s.clone()) } }
+    let w = load_wants(cfg)
+    v.wanted_paths = top_counts(w.paths, 10)
+    v.wanted_names = top_counts(w.names, 10)
     for d in st.days {
         if d.day == day_back(now, 0) { v.ssh_bots_today = d.ssh_bots }
         if d.day > day_back(now, 7) { v.ssh_bots_week = v.ssh_bots_week + d.ssh_bots }

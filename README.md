@@ -22,7 +22,7 @@
 | **Attackers** | A short list of addresses that tried more than one way in or used a fake key, with what each one did. Everyone else stays a number. |
 | **Certificates** | One message when HTTPS certificates have 10 days left, and again at 3. |
 | **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. |
-| **Traps** | Fake SSH ports and fake pages like `/.env`. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
+| **Traps** | Fake files like `/.env`, fake logins and fake SSH ports. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
 | **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
 | **Extras** | Maintenance windows, config editor with history and restore, badges, RSS and `/metrics`. |
 
@@ -150,18 +150,43 @@ the log.
 </details>
 
 <details>
-<summary><b>Fake pages</b></summary>
+<summary><b>Traps for bots</b></summary>
 <br>
 
-List the sites that should serve fake pages in `traps.hosts`, and send the trap paths on those sites
-to Periods. On any other site, a readable secret file is reported as a real leak.
+Bots ask every site for files like `/.env`. Periods can answer with small fake ones. The keys inside
+are different for every visitor, and you get an alert when someone comes back and uses one. Plain
+trap hits are only counted.
 
-The fake `.env` holds an admin login and an AI key that are different for every visitor. They lead to
-fake pages under `/internal/`, so send that path to Periods too. Trap hits are only counted. You get
-an alert when someone comes back and uses a key, with the visit it came from.
+1. Add the site to `traps.sites` in `periods.yaml`, build the config again and restart Periods. Sites
+   listed there only ever show traps, never the dashboard.
+2. Print the block for your web server with `periods traps --caddy` or `periods traps --nginx`. It
+   sends only junk paths to Periods. If Periods is down, only those paths fail.
 
-`robots.txt` on the dashboard also names an off-limits folder. Only crawlers that ignore the rules end
-up there.
+On Caddy, a script can do step 2. It keeps a backup, reloads without a restart and puts the old file
+back if any site starts to answer differently:
+
+```sh
+sudo bash deploy/caddy-traps.sh /path/to/periods 127.0.0.1:8787 example.com
+```
+
+Don't use it on sites that run PHP.
+
+| What a bot does | What it gets |
+|---|---|
+| asks for a secret file | a fake one under 2 KB, the same one all day |
+| tries to log in | "wrong password", and "locked" after 5 tries a day |
+| uses a fake key | a refusal, and you get an alert |
+| comes back more than 30 times an hour | a tiny 404 |
+
+All traps together answer at most 10 times a second and never use more than 8 of the 40 workers. In
+a test with 10,000 requests from 1,000 addresses, the dashboard still answered within 7 ms.
+
+For a fake AWS key that reports back from Amazon, make one at
+[canarytokens.org](https://canarytokens.org) and put it in `traps.aws_id` and `traps.aws_secret`.
+
+[`deploy/ssh-keys-only.sh`](deploy/ssh-keys-only.sh) turns off password logins over SSH, so there is
+nothing left to guess. It undoes itself after about five minutes unless you confirm that a new login
+works.
 
 </details>
 
@@ -200,6 +225,7 @@ root from hiding. To leave a kind out, add it to `watch.skip` in `periods.yaml`.
 | `periods web` | dashboard, API and uptime checks |
 | `periods run-loop` | security logs, traffic, tripwires, cleanup |
 | `periods honey` | fake SSH ports |
+| `periods traps` | web server block for the bot traps |
 | `periods check` | checks both config files |
 | `periods test-alert` | sends a test security alert |
 

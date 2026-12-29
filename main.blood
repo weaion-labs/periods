@@ -44,7 +44,11 @@ pub struct AnalyticsCfg { enabled: bool = false, log_path: str = "", format: str
 /// `hosts` names the sites that serve decoys. On any other site a readable secret file is an
 /// incident, not a trap.
 @derive(std.Json)
-pub struct TrapCfg { enabled: bool = false, paths: Vec<str> = [], hosts: Vec<str> = [] }
+pub struct TrapCfg { enabled: bool = false, paths: Vec<str> = [], hosts: Vec<str> = [],
+    /// Other sites whose web server sends only junk paths here. They never show the dashboard.
+    sites: Vec<str> = [],
+    /// Optional tripwire key for the fake AWS file.
+    aws_id: str = "", aws_secret: str = "" }
 
 @derive(std.Json)
 pub struct Config {
@@ -241,6 +245,7 @@ pub fn print_usage() needs { std.sys.Stdio } {
     say("  periods purge-resolved --config <file>        delete resolved cases")
     say("  periods export --config <file>                cases, logins and incidents as JSON")
     say("  periods canary-init --config <file> --name <n> --path <file>")
+    say("  periods traps --caddy | --nginx [--to 127.0.0.1:8787]   web server block for bot traps")
     say("  periods prune --config <file>                 drop everything older than 90 days")
     say("  periods service --config <file> --mode user|system [--out <dir>] [--bin <path>]")
     say("\nWith --auth password the login comes from PERIODS_WEB_PASSWORD in the environment.")
@@ -264,6 +269,7 @@ pub fn run_command() -> u8 needs { App } {
     let cmd = args.get_cloned(0) ?? ""
     if cmd.is_empty() || cmd == "help" || cmd == "--help" { print_usage(); return 0 }
     if cmd == "init" { return cmd_init(args) }
+    if cmd == "traps" { return cmd_traps(args) }
     let path = arg_value(args, "--config")
     if path.is_empty() { std.sys.Stdio.eprintln("periods: --config <file> is required"); return 1 }
     let cfg = try { load_config(path)? } catch { Oops { msg } => { std.sys.Stdio.eprintln("periods: bad config: ${msg}"); return 1 } }
@@ -359,7 +365,7 @@ pub fn cmd_purge_resolved(cfg: Config) -> u8 needs { Io } {
 // ---------- install helpers ----------
 
 pub fn starter_config(host: str) -> str {
-    "name: periods\nhost: ${yq(host)}\npoll_seconds: 5\nstate_dir: ./var\n\n# Security logs. This file is never editable from the dashboard, because sources and exec\n# channels run commands.\nsources:\n  - name: ssh\n    kind: command\n    command: journalctl -u ssh -u sshd --since '2 minutes ago' --no-pager\n    parser: sshd\n\nalerts:\n  dedup_window_seconds: 300\n  channels:\n    - name: local-file\n      kind: file\n      min_severity: info\n    # Sends security alerts through the providers set up in the dashboard.\n    - name: dashboard-providers\n      kind: providers\n      min_severity: high\n      rate_limit_per_hour: 30\n\nhoneyports: []\npolicy:\n  allow_ips: [127.0.0.1, '::1']\n\n# Caddy JSON access log, for per-site traffic.\nanalytics:\n  enabled: false\n  log_path: /var/log/caddy/periods-access.json\n\n# Alerts when the server itself changes. Kinds you can skip: keys, accounts, ports, jobs, services,\n# settings.\nwatch:\n  enabled: true\n  skip: []\n\ntraps:\n  enabled: true\n  paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]\n  hosts: []\n"
+    "name: periods\nhost: ${yq(host)}\npoll_seconds: 5\nstate_dir: ./var\n\n# Security logs. This file is never editable from the dashboard, because sources and exec\n# channels run commands.\nsources:\n  - name: ssh\n    kind: command\n    command: journalctl -u ssh -u sshd --since '2 minutes ago' --no-pager\n    parser: sshd\n\nalerts:\n  dedup_window_seconds: 300\n  channels:\n    - name: local-file\n      kind: file\n      min_severity: info\n    # Sends security alerts through the providers set up in the dashboard.\n    - name: dashboard-providers\n      kind: providers\n      min_severity: high\n      rate_limit_per_hour: 30\n\nhoneyports: []\npolicy:\n  allow_ips: [127.0.0.1, '::1']\n\n# Caddy JSON access log, for per-site traffic.\nanalytics:\n  enabled: false\n  log_path: /var/log/caddy/periods-access.json\n\n# Alerts when the server itself changes. Kinds you can skip: keys, accounts, ports, jobs, services,\n# settings.\nwatch:\n  enabled: true\n  skip: []\n\ntraps:\n  enabled: true\n  paths: [/.env, /.git/config, /wp-login.php, /admin, /phpmyadmin]\n  # Sites that send only junk paths here. See \"Traps for bots\" in the README.\n  sites: []\n  # Sites that show the dashboard and should have traps too.\n  hosts: []\n"
 }
 
 pub fn starter_monitors() -> str {

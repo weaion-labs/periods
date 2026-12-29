@@ -86,6 +86,28 @@ ok("attackers are listed", isinstance(call("GET", "/api/v1/security", cookie=C)[
 ok("unknown attacker", call("GET", "/api/v1/security/attacker?ip=192.0.2.1", cookie=C)[0] == 404)
 ok("attacker page needs a login", call("GET", "/api/v1/security/attacker?ip=192.0.2.1")[0] == 401)
 
+# more bait. Only the first answers of an hour are prizes, so this part comes last in the traps.
+IP = {"X-Forwarded-For": "198.51.100.20"}
+time.sleep(1.1)  # all traps together answer ten times a second
+for f, mark in (("/.aws/credentials", "[default]"), ("/wp-config.php.bak", "DB_NAME"), ("/backup.sql", "MySQL dump"), ("/config.json", "apiKey"), ("/app/.env.production", "APP_NAME")):
+    s, t, _ = call("GET", f, headers=IP, raw=True)
+    ok("bait " + f, s == 200 and mark in t.decode() and len(t) < 2048, f"{s} {t[:60]}")
+ok("random php is just missing", call("GET", "/k.php", headers=IP, raw=True)[0] == 404)
+time.sleep(1.1)
+got = [call("POST", "/wp-login.php", b"log=admin&pwd=x", headers={**IP, "Content-Type": "application/x-www-form-urlencoded"}, raw=True)[0] for _ in range(7)]
+ok("fake login locks after five tries", got == [200] * 5 + [403] * 2, str(got))
+time.sleep(1.1)
+got = []
+for i in range(40):
+    got.append(call("GET", "/.env", headers={"X-Forwarded-For": "198.51.100.21"}, raw=True)[0])
+    time.sleep(0.11)
+ok("then only a wall", got.count(200) == 30 and got[-1] == 404, str(got))
+ok("the wall does not hide the dashboard", call("GET", "/", headers={"X-Forwarded-For": "198.51.100.21"}, raw=True)[0] == 200)
+SITE = {"Host": "trap-only.example", "X-Forwarded-For": "198.51.100.22"}
+ok("trap-only site gives bait", b"trap-only.example" in call("GET", "/.env", headers=SITE, raw=True)[1])
+for f in ("/", "/index.html", "/api/v1/ready", "/api/v1/overview", "/api/v1/auth/session", "/api/v1/events", "/metrics", "/sw.js"):
+    ok("trap-only site hides " + f, call("GET", f, cookie=C, headers=SITE, raw=True)[0] == 404)
+
 # monitors
 s, m, _ = call("POST", "/api/v1/monitors", {"name": "Tëst \"q\"", "group": "Tmp", "type": "http", "url": BASE + "/api/v1/health", "interval": "1h", "timeout": "5s", "conditions": ["[STATUS] == 200"], "headers": {"Authorization": "Bearer sekrit"}, "tags": ["a"], "paused": False, "dns": None}, C)
 ok("create", s == 201, str(m))

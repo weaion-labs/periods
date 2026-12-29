@@ -21,6 +21,16 @@ const DID: Record<string, string> = {
 
 const SHOWN = 10
 
+const MOOD = 'Grumpy Sneaky Sleepy Clumsy Hungry Nosy Soggy Dizzy Rusty Smelly Bored Lost Greedy Wobbly Cranky Itchy Noisy Lazy Fuzzy Sweaty Confused Dusty Jumpy Moldy'.split(' ')
+const BEAST = 'Goblin Raccoon Pigeon Gremlin Toad Weasel Troll Seagull Possum Hamster Imp Crab Ferret Badger Goose Newt Mole Vulture Ogre Moth Leech Donkey Magpie Slug'.split(' ')
+
+/** The same address always gets the same silly name. */
+function nickname(ip: string) {
+  let h = 2166136261
+  for (let i = 0; i < ip.length; i++) h = Math.imul(h ^ ip.charCodeAt(i), 16777619) >>> 0
+  return `${MOOD[h % MOOD.length]} ${BEAST[Math.floor(h / 4096) % BEAST.length]}`
+}
+
 /** Addresses that did more than knock on one door. Everyone else is only a number. */
 export function AttackersCard({ list }: { list: Attacker[] }) {
   const [all, setAll] = useState(false)
@@ -64,7 +74,9 @@ function Row({ a, open, onToggle }: { a: Attacker; open: boolean; onToggle: () =
       >
         <span className="seed mt-1" style={{ backgroundColor: hot ? 'var(--seed-tangerine)' : 'var(--seed-sun)' }} />
         <span className="min-w-0 flex-1">
-          <span className="block font-mono-tech text-[13px] font-semibold break-all">{a.ip}</span>
+          <span className="block text-[14px] font-bold">
+            {nickname(a.ip)} <span className="font-mono-tech text-[12px] font-normal text-[var(--ink-3)] break-all">{a.ip}</span>
+          </span>
           <span className="flex flex-wrap gap-1.5 mt-1.5">
             {a.doors.map((d) => (
               <span
