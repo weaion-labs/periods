@@ -45,7 +45,7 @@ pub struct Alert {
 }
 
 @derive(std.Json)
-pub struct LoginRec { time: str = "", ip: str = "", user: str = "", fresh: bool = false }
+pub struct LoginRec { time: str = "", ip: str = "", user: str = "", fresh: bool = false, at: u64 = 0 }
 
 @derive(std.Json)
 pub struct DayCount { day: str = "", ssh_bots: u64 = 0, honey: u64 = 0, traps: u64 = 0, logins: u64 = 0 }
@@ -184,6 +184,21 @@ pub fn recent_fails(cur: Cursor, ip: str, now: u64, window: u64) -> u64 {
     n
 }
 
+/// The newest successful SSH login within `within` seconds, as (ip, user, seconds ago).
+pub fn recent_login(st: State, now: u64, within: u64) -> (str, str, u64) {
+    let i = st.logins.len()
+    while i > 0 {
+        i = i - 1
+        let l = st.logins[i]
+        if l.at > 0 && l.at + within >= now && !l.ip.is_empty() { return (l.ip.clone(), l.user.clone(), now - l.at) }
+    }
+    ("", "", 0)
+}
+
+pub fn ago_text(sec: u64) -> str {
+    if sec < 60 { "${sec}s" } else if sec < 3600 { "${sec / 60}m" } else { "${sec / 3600}h" }
+}
+
 /// Folds one event into the state. Returns an alert when the case is worth sending.
 pub fn apply_event(mut st: State, mut cur: Cursor, cfg: Config, ev: Event, now: u64) -> Option<Alert> {
     let stamp = iso_ms(now.to_i64() * 1000000000)
@@ -208,7 +223,7 @@ pub fn apply_event(mut st: State, mut cur: Cursor, cfg: Config, ev: Event, now: 
         let fresh = !ip.is_empty() && !st.login_ips.contains(ip)
         if fresh { st.login_ips.push(ip.clone()); st.login_ips = drop_front(st.login_ips, 500) }
         st.days[d].logins = st.days[d].logins + 1
-        st.logins.push(LoginRec { time: stamp.clone(), ip: ip.clone(), user: ev.user.clone(), fresh: fresh })
+        st.logins.push(LoginRec { time: stamp.clone(), ip: ip.clone(), user: ev.user.clone(), fresh: fresh, at: now })
         if st.logins.len() > 200 { st.logins = st.logins.slice(st.logins.len() - 200, st.logins.len()) }
         let fails = recent_fails(cur, ip, now, window)
         let _ = cur.fails.remove(ip)
@@ -216,23 +231,29 @@ pub fn apply_event(mut st: State, mut cur: Cursor, cfg: Config, ev: Event, now: 
     }
     let r = rule_for(kind) ?? return .None
     if ev.quiet || cfg.policy.suppress_rules.contains(r.id) { return .None }
+    // A server change has no address of its own. Show the newest recent SSH login as a hint.
+    let summary = ev.text.clone()
+    if kind.starts_with("new_") {
+        let (rip, ruser, age) = recent_login(st, now, 900)
+        if !rip.is_empty() { summary = "${summary} (recent SSH login: ${ruser} from ${rip}, ${ago_text(age)} before)" }
+    }
     if !ip.is_empty() && (cfg.policy.allow_ips.contains(ip) || cfg.policy.suppress_ips.contains(ip)) { return .None }
     let key = "${r.id}|${if ip.is_empty() { clip(ev.text, 80) } else { ip.clone() }}"
     let at: Option<u64> = .None
     let i: u64 = 0
     while i < st.cases.len() { if st.cases[i].key == key && st.cases[i].status == "open" { at = .Some(i) }; i = i + 1 }
     let c = if at is .Some(k) { st.cases[k].clone() } else {
-        Case { id: "case-${text_hash("${key}|${stamp}|${st.cases.len()}")}", key: key.clone(), rule: r.id.clone(), ip: ip.clone(), severity: r.severity.clone(), score: r.score, verdict: if r.score >= 80 { "act" } else { "review" }, title: r.title.clone(), summary: ev.text.clone(), first_seen: stamp.clone(), recommended_next_steps: next_steps(r.id) }
+        Case { id: "case-${text_hash("${key}|${stamp}|${st.cases.len()}")}", key: key.clone(), rule: r.id.clone(), ip: ip.clone(), severity: r.severity.clone(), score: r.score, verdict: if r.score >= 80 { "act" } else { "review" }, title: r.title.clone(), summary: summary.clone(), first_seen: stamp.clone(), recommended_next_steps: next_steps(r.id) }
     }
     c.count = c.count + 1
     c.last_seen = stamp.clone()
-    c.summary = ev.text.clone()
-    c.evidence.push("${stamp} ${ev.text}")
+    c.summary = summary.clone()
+    c.evidence.push("${stamp} ${summary}")
     c.evidence = drop_front(c.evidence, 20)
     let wait = if severity_rank(r.severity) >= 4 { std.num.max(window, 3600) } else { std.num.max(window, 21600) }
     let due = c.last_alert == 0 || now >= c.last_alert + wait
     if due { c.last_alert = now }
-    let out: Option<Alert> = if due { .Some(Alert { id: "alert-${c.id}-${now}", case_id: c.id.clone(), time: stamp.clone(), host: cfg.host.clone(), severity: r.severity.clone(), title: r.title.clone(), summary: ev.text.clone(), evidence: drop_front(c.evidence, 3), recommended_next_steps: c.recommended_next_steps.clone() }) } else { .None }
+    let out: Option<Alert> = if due { .Some(Alert { id: "alert-${c.id}-${now}", case_id: c.id.clone(), time: stamp.clone(), host: cfg.host.clone(), severity: r.severity.clone(), title: r.title.clone(), summary: summary.clone(), evidence: drop_front(c.evidence, 3), recommended_next_steps: c.recommended_next_steps.clone() }) } else { .None }
     if at is .Some(k) { st.cases[k] = c } else { st.cases.push(c) }
     out
 }
@@ -700,6 +721,19 @@ test "only logins that matter raise alerts" {
     assert k.severity == "critical"
     let f = apply_event(mut st, mut cur, cfg, Event { kind: "bait", ip: "3.3.3.3", text: "x" }, 2000000101) ?? { assert false; return }
     assert f.severity == "high"
+}
+
+test "server changes show the newest recent SSH login" {
+    let cfg = Config {}
+    let st = State {}
+    let cur = Cursor {}
+    let _ = apply_event(mut st, mut cur, cfg, Event { kind: "ssh_ok", ip: "1.1.1.1", user: "sam" }, 2000000100)
+    let a = apply_event(mut st, mut cur, cfg, Event { kind: "new_settings", text: "/etc/ssh/sshd_config" }, 2000000160) ?? { assert false; return }
+    assert a.summary.contains("recent SSH login: sam from 1.1.1.1, 1m before")
+    assert a.summary.starts_with("/etc/ssh/sshd_config") && a.summary.len() < 120
+    assert a.evidence[0].contains("recent SSH login: sam from 1.1.1.1")
+    let b = apply_event(mut st, mut cur, cfg, Event { kind: "new_jobs", text: "cron" }, 2000001100) ?? { assert false; return }
+    assert b.summary == "cron"
 }
 
 test "old and extra cases are pruned" {
