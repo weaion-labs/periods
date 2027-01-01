@@ -21,8 +21,8 @@
 | **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
 | **Attackers** | A short list of addresses that tried more than one way in or used a fake key, with what each one did. Everyone else stays a number. |
 | **Certificates** | One message when HTTPS certificates have 10 days left, and again at 3. |
-| **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. |
-| **Traps** | Fake files like `/.env`, fake logins and fake SSH ports. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
+| **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. Changes also show the newest recent SSH login address as a hint. |
+| **Traps** | Fake files like `/.env`, hidden honeypot URLs, fake logins and fake SSH ports. Every visitor gets different fake keys, so you know who took a key when someone uses it. A Canarytokens AWS key can report use outside the server. |
 | **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
 | **Extras** | Maintenance windows, config editor with history and restore, badges, RSS and `/metrics`. |
 
@@ -202,7 +202,9 @@ works.
 
 On by default. Once a minute Periods looks at SSH keys, accounts and sudo rights, open ports, cron
 jobs, systemd services and the SSH settings. The first look only learns what is there. Your own
-changes alert too, so resolve those cases.
+changes alert too, so resolve those cases. When a change appears, the alert adds the newest SSH
+login from the last 15 minutes as a hint. That is context, not proof, because a local process has
+no address.
 
 Without root it can't read other users' keys or root's. It also can't stop someone who already is
 root from hiding. To leave a kind out, add it to `watch.skip` in `periods.yaml`.
@@ -241,17 +243,18 @@ root from hiding. To leave a kind out, add it to `watch.skip` in `periods.yaml`.
 
 ## How light is it
 
-Measured for about 2 hours after a fresh start on a small 6 core server with 18 monitors, most
-checked once a minute.
+Measured on a small 6 core server with 18 monitors, most checked once a minute. The fresh start
+numbers are after the latest trap additions. The longer run happened earlier, before those small
+handlers were added.
 
-| | After about 2 hours |
-| --- | --- |
-| Memory, dashboard and checks | 14 MB (peak 14 MB) |
-| Memory, security watcher | 5.5 MB (peak 5.5 MB) |
-| Memory, fake SSH port | not running |
-| CPU, all together | about 11% of one core (dashboard about 10%, watcher about 1%) |
-| Data on disk | 2.3 MB, trimmed by itself |
-| Anonymous huge pages | 0 |
+| | Fresh start | After about 2 hours |
+| --- | --- | --- |
+| Memory, dashboard and checks | 6.6 MB (peak 6.6 MB) | 14 MB (peak 14 MB) |
+| Memory, security watcher | 5.3 MB (peak 5.3 MB) | 5.5 MB (peak 5.5 MB) |
+| Memory, fake SSH port | not running | not running |
+| CPU, all together | about 11% of one core | about 11% of one core (dashboard about 10%, watcher about 1%) |
+| Data on disk | 4.0 MB | 2.3 MB, trimmed by itself |
+| Anonymous huge pages | 0 | 0 |
 
 systemd restarts the dashboard if it ever passes 400 MB. Fewer checks per minute means less CPU,
 because each web check starts `curl`.
