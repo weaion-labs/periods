@@ -196,18 +196,18 @@ pub fn bait_file(cfg: Config, kind: str, host: str, t: str) -> str {
 
 /// Junk paths that no site without PHP uses. `/config.json` and `/admin` are left out, since real
 /// sites have those.
-pub const TRAP_PATTERN: str = "(?i)^/((.+/)?\\.env([._-][^/]*)?|(.+/)?\\.git(/.*)?|(.+/)?\\.aws/.*|[^/]+\\.sql|wp-(admin|content|includes|json)(/.*)?|(.+/)?[^/]+\\.php([.~_-][^/]*)?|cgi-bin/.*|actuator(/.*)?|internal/(login|ai/.*|storage.*))$$"
+pub const TRAP_PATTERN: str = "(?i)^/((.+/)?\\.env([._-][^/]*)?|(.+/)?\\.git(/.*)?|(.+/)?\\.aws/.*|[^/]+\\.sql|(.+/)?(config|runtime-config|firebase-config|env)\\.(json|js)|wp-(admin|content|includes|json)(/.*)?|(.+/)?[^/]+\\.php([.~_-][^/]*)?|cgi-bin/.*|actuator(/.*)?|internal/(login|ai/.*|storage.*))$$"
 
 pub fn cmd_traps(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let to = if arg_value(args, "--to").is_empty() { "127.0.0.1:8787" } else { arg_value(args, "--to") }
     if safe_token(to, 100) != to { std.sys.Stdio.eprintln("periods: --to must look like 127.0.0.1:8787"); return 1 }
     if args.contains("--caddy") {
         // try_files has already rewritten the path by now, so this looks at the original one.
-        say("# Sends junk paths that only bots ask for to Periods. Not for sites that run PHP.\n(periods_traps) {\n\t@periods_trap vars_regexp {http.request.orig_uri.path} `${TRAP_PATTERN}`\n\thandle @periods_trap {\n\t\trewrite * {http.request.orig_uri}\n\t\treverse_proxy ${to} {\n\t\t\theader_up X-Forwarded-For {client_ip}\n\t\t}\n\t}\n}")
+        say("# Sends junk paths that only bots ask for to Periods. Not for sites that run PHP or serve real config files.\n(periods_traps) {\n\t@periods_trap vars_regexp {http.request.orig_uri.path} `${TRAP_PATTERN}`\n\thandle @periods_trap {\n\t\trewrite * {http.request.orig_uri}\n\t\treverse_proxy ${to} {\n\t\t\theader_up X-Forwarded-For {client_ip}\n\t\t}\n\t}\n}")
         return 0
     }
     if args.contains("--nginx") {
-        say("# Sends junk paths that only bots ask for to Periods. Put it first in a server block, and not on\n# sites that run PHP.\nlocation ~ \"${TRAP_PATTERN}\" {\n    proxy_pass http://${to};\n    proxy_set_header Host $$host;\n    proxy_set_header X-Forwarded-For $$remote_addr;\n    proxy_set_header X-Forwarded-Proto $$scheme;\n    client_max_body_size 64k;\n}")
+        say("# Sends junk paths that only bots ask for to Periods. Put it first in a server block, and not on\n# sites that run PHP or serve real config files.\nlocation ~ \"${TRAP_PATTERN}\" {\n    proxy_pass http://${to};\n    proxy_set_header Host $$host;\n    proxy_set_header X-Forwarded-For $$remote_addr;\n    proxy_set_header X-Forwarded-Proto $$scheme;\n    client_max_body_size 64k;\n}")
         return 0
     }
     std.sys.Stdio.eprintln("periods: traps needs --caddy or --nginx")

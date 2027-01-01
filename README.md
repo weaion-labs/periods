@@ -169,7 +169,7 @@ back if any site starts to answer differently:
 sudo bash deploy/caddy-traps.sh /path/to/periods 127.0.0.1:8787 example.com
 ```
 
-Don't use it on sites that run PHP.
+Don't use it on sites that run PHP or serve real `config.json` / `config.js` files.
 
 | What a bot does | What it gets |
 |---|---|
