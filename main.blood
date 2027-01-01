@@ -50,7 +50,9 @@ pub struct TrapCfg { enabled: bool = false, paths: Vec<str> = [], hosts: Vec<str
     /// Optional tripwire key for the fake AWS file.
     aws_id: str = "", aws_secret: str = "",
     /// Optional path that receives Canarytokens webhook callbacks. It lives on a trap host.
-    canary_webhook: str = "" }
+    canary_webhook: str = "",
+    /// Optional DNS canary host used as an external service name in fake files.
+    dns_host: str = "" }
 
 @derive(std.Json)
 pub struct Config {

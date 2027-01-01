@@ -19,12 +19,17 @@ Read `README.md` first. Keep it light, quiet and safe for real sites.
 
 ## Traps and honeytokens
 
-- Fake files may include per-visitor keys and a hidden URL under `/internal/ai/admin/`.
+- Fake files may include per-visitor keys and a hidden URL under `/internal/ai/admin/<file>/`.
 - Hidden URL tokens are signed by `bait.secret`. Never log or commit that secret.
+- Each fake file gets its own hidden URL label so alerts name the file that was read.
 - Alerts from hidden URLs, fake keys and the Canarytokens webhook use normal security cases.
 - The Canarytokens webhook path is configured in `traps.canary_webhook`. It must be long, random
   and must not be committed to the repository.
 - Store real `traps.aws_id` and `traps.aws_secret` only in the local server config, never in git.
+- `traps.dns_host` holds an optional Canarytokens DNS name used as a fake mail host.
+- The Canarytokens webhook parser may keep only source IP, token type, time and user agent.
+  Never store `manage_url` or the token management secret from the webhook body. Ignore the
+  Canarytokens webhook verification request.
 - Never store passwords typed by visitors. Keep log lines small and safe to show as text.
 
 ## Memory and tests

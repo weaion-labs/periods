@@ -49,3 +49,4 @@ traps:
   aws_id: ""
   aws_secret: ""
   canary_webhook: ""
+  dns_host: ""

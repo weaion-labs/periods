@@ -77,22 +77,58 @@ pub fn trap_page(title: str, body: str) -> Resp {
     Resp { ctype: "text/html; charset=utf-8", text: "<!doctype html><html lang=\"en\"><head><title>${title}</title><meta name=\"robots\" content=\"noindex\"></head><body>${body}</body></html>" }
 }
 
+/// Safe details from a Canarytokens webhook body: source IP, token type, time, user agent.
+/// Never reads or stores manage_url or token, which control the token.
+pub fn canary_fields(body: str) -> (str, str, str, str) {
+    let d = try { std.json.Doc.parse(clip(body, 16384))? } catch { _ => return ("", "", "", "") }
+    let root = d.root()
+    let src = ""
+    let kind = ""
+    let when = ""
+    let ua = ""
+    if root.get("src_ip") is .Some(n) { src = safe_token(n.as_str() ?? "", 64) }
+    if root.get("token_type") is .Some(n) { kind = safe_token(n.as_str() ?? "", 32) }
+    if kind.is_empty() { if root.get("channel") is .Some(n) { kind = safe_token(n.as_str() ?? "", 32) } }
+    if root.get("time") is .Some(n) { when = safe_token(n.as_str() ?? "", 40) }
+    if root.get("additional_data") is .Some(a) { if a.get("useragent") is .Some(n) { ua = safe_token(n.as_str() ?? "", 120) } }
+    (src, kind, when, ua)
+}
+
+/// The test Canarytokens sends while saving a webhook. It is not an attacker.
+pub fn canary_is_test(body: str) -> bool {
+    let d = try { std.json.Doc.parse(clip(body, 16384))? } catch { _ => return false }
+    if d.root().get("memo") is .Some(n) { return (n.as_str() ?? "").contains("Congrats!") }
+    false
+}
+
+pub fn hidden_source(label: str) -> str {
+    if label == "env" { "/.env" } else if label == "wp" { "/wp-config.php.bak" } else if label == "sql" { "/backup.sql" } else if label == "json" { "/config.json" } else if label == "js" { "/config.js" } else if label.is_empty() { "/old" } else { "" }
+}
+
 pub fn trap_reply(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock } {
     if !h.cfg.traps.canary_webhook.is_empty() && r.path == h.cfg.traps.canary_webhook {
         let now = now_seconds()
-        let fresh = h.m.with { mut e => allow(mut e.bait_uses, "cw", now, 60, 5) }
-        if fresh { append_log("${h.cfg.state_dir}/canarywebhook-events.jsonl", "canarywebhook ip=${safe_token(r.ip, 64)} ua=${safe_token(r.head("user-agent"), 120)} ts=${now}\n") }
+        if !canary_is_test(r.body) {
+            let got = canary_fields(r.body)
+            let src = if got.0.is_empty() { safe_token(r.ip, 64) } else { got.0.clone() }
+            let kind = if got.1.is_empty() { safe_token(r.head("user-agent"), 32) } else { got.1.clone() }
+            let fresh = h.m.with { mut e => allow(mut e.bait_uses, "cw", now, 60, 10) }
+            if fresh { append_log("${h.cfg.state_dir}/canarywebhook-events.jsonl", "canarywebhook src=${src} kind=${kind} when=${if got.2.is_empty() { "unknown" } else { got.2.clone() }} ua=${if got.3.is_empty() { "unknown" } else { got.3.clone() }} ts=${now}\n") }
+        }
         return Resp { ctype: "text/plain; charset=utf-8", text: "ok\n" }
     }
     if r.path.starts_with(BAIT_HIDDEN) {
-        let tok = r.path[BAIT_HIDDEN.len()..].clone()
-        let tok = if tok.ends_with("/") { tok[0..(tok.len() - 1)].clone() } else { tok }
-        if bait_token_ok(h.bait, tok) {
+        let rest = r.path[BAIT_HIDDEN.len()..].clone()
+        let label0 = if find_opt(rest, "/") is .Some(i) { rest[0..i].clone() } else { "" }
+        let tok0 = if find_opt(rest, "/") is .Some(i) { rest[(i + 1)..].clone() } else { rest.clone() }
+        let tok = if tok0.ends_with("/") { tok0[0..(tok0.len() - 1)].clone() } else { tok0 }
+        let source = hidden_source(label0)
+        if !source.is_empty() && bait_token_ok(h.bait, tok) {
             let now = now_seconds()
             let fresh = h.m.with { mut e => allow(mut e.bait_uses, "h:${tok}", now, 600, 3) }
             if fresh {
                 let b = bait_taker(h.cfg, tok)
-                append_log("${h.cfg.state_dir}/honeytoken-events.jsonl", "honeytoken ip=${safe_token(r.ip, 64)} at=${safe_token(target_host(r.head("host")), 100)}${safe_token(r.path, 120)} taker=${if b.ip.is_empty() { "unknown" } else { safe_token(b.ip, 64) }} taken=${safe_token(b.time, 40)} from=${safe_token(b.host, 100)}${safe_token(b.path, 120)} ts=${now}\n")
+                append_log("${h.cfg.state_dir}/honeytoken-events.jsonl", "honeytoken ip=${safe_token(r.ip, 64)} at=${safe_token(target_host(r.head("host")), 100)}${safe_token(r.path, 120)} taker=${if b.ip.is_empty() { "unknown" } else { safe_token(b.ip, 64) }} taken=${safe_token(b.time, 40)} from=${safe_token(target_host(r.head("host")), 100)}${source} ts=${now}\n")
             }
         }
         return wall()
@@ -143,16 +179,17 @@ pub fn trap_reply(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock
 /// The small prize. Each one holds the visitor's own keys, and all of them lead to `/internal/`.
 pub fn bait_file(cfg: Config, kind: str, host: str, t: str) -> str {
     let ai = "https://${host}${BAIT_AI}"
+    let awsjson = if !cfg.traps.aws_id.is_empty() { "\"awsAccessKeyId\":\"${one_line(cfg.traps.aws_id)}\",\"awsSecretAccessKey\":\"${one_line(cfg.traps.aws_secret)}\",\"awsRegion\":\"eu-central-1\"," } else { "" }
     if kind == "aws" {
         // A real tripwire key, for example from canarytokens.org, tells when a thief tries it at Amazon.
         if !cfg.traps.aws_id.is_empty() { return "[default]\naws_access_key_id = ${one_line(cfg.traps.aws_id)}\naws_secret_access_key = ${one_line(cfg.traps.aws_secret)}\nregion = eu-central-1\n" }
         return "[default]\naws_access_key_id = PORTAL-${t}\naws_secret_access_key = Sk-${t}\nregion = eu-central-1\nendpoint_url = https://${host}/internal/storage\n"
     }
-    if kind == "wpconfig" { return "<?php\ndefine( 'DB_NAME', 'portal' );\ndefine( 'DB_USER', 'portal' );\ndefine( 'DB_PASSWORD', 'Wq7-${t[4..12]}' );\ndefine( 'DB_HOST', '127.0.0.1' );\n// Admin: https://${host}${BAIT_LOGIN} portal-admin / Pt-${t}\ndefine( 'AI_API_KEY', 'sk-int-${t}' );\ndefine( 'AI_BASE_URL', '${ai}' );\n// Admin audit: ${hidden_url(host, t)}\n$$table_prefix = 'wp_';\n" }
-    if kind == "sql" { return "-- MySQL dump 10.13  Distrib 8.0.36\nCREATE TABLE `users` (`id` int, `name` varchar(64), `password` varchar(64), `login_url` varchar(255));\nINSERT INTO `users` VALUES (1,'portal-admin','Pt-${t}','https://${host}${BAIT_LOGIN}');\nCREATE TABLE `api_keys` (`id` int, `base_url` varchar(255), `value` varchar(64));\nINSERT INTO `api_keys` VALUES (1,'${ai}','sk-int-${t}');\nINSERT INTO `settings` VALUES ('admin_url','${hidden_url(host, t)}');\n-- Dump completed\n" }
-    if kind == "json" { return "{\"env\":\"production\",\"apiUrl\":\"${ai}\",\"adminUrl\":\"${hidden_url(host, t)}\",\"apiKey\":\"sk-int-${t}\"}\n" }
-    if kind == "js" { return "window.__CONFIG__ = { env: \"production\", apiUrl: \"${ai}\", adminUrl: \"${hidden_url(host, t)}\", apiKey: \"sk-int-${t}\" };\n" }
-    bait_env(host, t)
+    if kind == "wpconfig" { return "<?php\ndefine( 'DB_NAME', 'portal' );\ndefine( 'DB_USER', 'portal' );\ndefine( 'DB_PASSWORD', 'Wq7-${t[4..12]}' );\ndefine( 'DB_HOST', '127.0.0.1' );\n// Admin: https://${host}${BAIT_LOGIN} portal-admin / Pt-${t}\ndefine( 'AI_API_KEY', 'sk-int-${t}' );\ndefine( 'AI_BASE_URL', '${ai}' );\n// Admin audit: ${hidden_url(host, t, "wp")}\n$$table_prefix = 'wp_';\n" }
+    if kind == "sql" { return "-- MySQL dump 10.13  Distrib 8.0.36\nCREATE TABLE `users` (`id` int, `name` varchar(64), `password` varchar(64), `login_url` varchar(255));\nINSERT INTO `users` VALUES (1,'portal-admin','Pt-${t}','https://${host}${BAIT_LOGIN}');\nCREATE TABLE `api_keys` (`id` int, `base_url` varchar(255), `value` varchar(64));\nINSERT INTO `api_keys` VALUES (1,'${ai}','sk-int-${t}');\nINSERT INTO `settings` VALUES ('admin_url','${hidden_url(host, t, "sql")}');\n-- Dump completed\n" }
+    if kind == "json" { return "{\"env\":\"production\",${awsjson}\"apiUrl\":\"${ai}\",\"adminUrl\":\"${hidden_url(host, t, "json")}\",\"apiKey\":\"sk-int-${t}\"}\n" }
+    if kind == "js" { return "window.__CONFIG__ = { env: \"production\", apiUrl: \"${ai}\", adminUrl: \"${hidden_url(host, t, "js")}\", apiKey: \"sk-int-${t}\" };\n" }
+    bait_env(cfg, host, t)
 }
 
 // ---------- for the web server in front ----------
@@ -219,10 +256,26 @@ test "every prize holds a key we can recognise and stays small" {
 
 test "hidden URLs carry the visitor token and keep files small" {
     let t = bait_token("s3cret", "1.1.1.1", "x.example", "2033-05-18")
-    assert hidden_url("x.example", t) == "https://x.example/internal/ai/admin/${t}"
+    assert hidden_url("x.example", t, "env") == "https://x.example/internal/ai/admin/env/${t}"
     assert bait_token_ok("s3cret", t)
-    for k in ["env", "wpconfig", "sql", "json", "js"] {
-        let f = bait_file(Config {}, k, "x.example", t)
-        assert f.contains("/internal/ai/admin/${t}") && f.len() < 2048
+    for x in [("env", "env"), ("wpconfig", "wp"), ("sql", "sql"), ("json", "json"), ("js", "js")] {
+        let f = bait_file(Config {}, x.0, "x.example", t)
+        assert f.contains("/internal/ai/admin/${x.1}/${t}") && f.len() < 2048
     }
+    let cfg = Config { traps: TrapCfg { aws_id: "AKIAEXAMPLE", aws_secret: "secret" } }
+    assert bait_file(cfg, "env", "x.example", t).contains("AWS_ACCESS_KEY_ID=AKIAEXAMPLE")
+    assert bait_file(cfg, "json", "x.example", t).contains("\"awsAccessKeyId\":\"AKIAEXAMPLE\"")
+    let cfg2 = Config { traps: TrapCfg { dns_host: "abc.canarytokens.example" } }
+    assert bait_file(cfg2, "env", "x.example", t).contains("MAIL_HOST=abc.canarytokens.example")
+}
+
+test "canary webhook payload is read safely" {
+    let body = "{\"memo\":\"trap\",\"manage_url\":\"https://secret/manage\",\"channel\":\"DNS\",\"token_type\":\"dns\",\"src_ip\":\"203.0.113.9\",\"time\":\"2027-01-01 10:00:00 (UTC)\",\"additional_data\":{\"useragent\":\"Mozilla/5.0 test\"}}"
+    let f = canary_fields(body)
+    assert f.0 == "203.0.113.9" && f.1 == "dns" && f.2.starts_with("2027-01-01") && f.3 == "Mozilla/5.0_test"
+    assert !canary_is_test(body)
+    assert canary_is_test("{\"memo\":\"Congrats! The newly saved webhook works\"}")
+    let bad = canary_fields("not json")
+    assert bad.0.is_empty() && bad.1.is_empty()
+    assert hidden_source("env") == "/.env" && hidden_source("wp") == "/wp-config.php.bak" && hidden_source("nope").is_empty()
 }

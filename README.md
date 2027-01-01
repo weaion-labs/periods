@@ -181,14 +181,19 @@ Don't use it on sites that run PHP.
 All traps together answer at most 10 times a second and never use more than 8 of the 40 workers. In
 a test with 10,000 requests from 1,000 addresses, the dashboard still answered within 7 ms.
 
-Fake files also carry a hidden per-visitor URL. Only a bot reading the fake files should open it,
-and opening one raises a high alert. No real page exists there.
+Fake files also carry hidden per-visitor URLs, one per file. Only a bot reading a fake file should
+open one, and opening it raises a high alert naming that file. No real page exists there.
 
 For a fake AWS key that reports back from Amazon, make one at
 [canarytokens.org](https://canarytokens.org) and put it in `traps.aws_id` and `traps.aws_secret`.
-To get its alert in Periods too, set `traps.canary_webhook` to a long random path under the trap
-path, such as `/internal/ai/admin/audit-...`, and use `https://<site><path>` as the webhook URL
-when creating the token.
+The fake `.env` and `config.json` also include it, so a bot that grabs only one of those still trips
+the key. A free DNS token can go in `traps.dns_host` and appears as a mail server host.
+
+To get Canarytokens alerts in Periods too, set `traps.canary_webhook` to a long random path under
+the trap path, such as `/internal/ai/admin/audit-...`, and use `https://<site><path>` as the webhook
+URL when creating the token. Periods keeps only the source address, token type, time and user agent
+from the webhook. It never stores the management link or token secret, and it ignores the test call
+sent when a webhook is saved.
 
 [`deploy/ssh-keys-only.sh`](deploy/ssh-keys-only.sh) turns off password logins over SSH, so there is
 nothing left to guess. It undoes itself after about five minutes unless you confirm that a new login

@@ -137,7 +137,17 @@ pub fn parse_line(parser: str, line: str) -> Option<Event> {
     }
     if parser == "bait" { return .Some(Event { kind: "bait", ip: kv(t, "ip="), text: bait_text(t) }) }
     if parser == "honeytoken" { return .Some(Event { kind: "honeytoken", ip: kv(t, "ip="), text: hidden_text(t) }) }
-    if parser == "canarywebhook" { return .Some(Event { kind: "canarywebhook", text: "Canarytokens reported a trap token was used. No real access. Check the Canarytokens email for details." }) }
+    if parser == "canarywebhook" {
+        let src = kv(t, "src=")
+        let kind = kv(t, "kind=")
+        let when = kv(t, "when=")
+        let ua = kv(t, "ua=")
+        let what = if kind == "aws_keys" || kind == "aws" { "AWS key" } else if kind == "dns" { "DNS hostname" } else if kind == "web" || kind == "http" { "hidden URL" } else if kind == "smtp" { "SMTP email" } else { "trap token" }
+        let from = if src.is_empty() || src == "unknown" { "" } else { " from ${src}" }
+        let at = if when.is_empty() || when == "unknown" { "" } else { " at ${when}" }
+        let who = if ua.is_empty() || ua == "unknown" { "" } else { " (${clip(ua, 70)})" }
+        return .Some(Event { kind: "canarywebhook", ip: if is_ip(src) { src.clone() } else { "" }, text: "Canarytokens: ${what} used${from}${at}${who}. No real access." })
+    }
     parse_sshd(t)
 }
 
@@ -729,8 +739,10 @@ test "only logins that matter raise alerts" {
     assert f.severity == "high"
     let h = apply_event(mut st, mut cur, cfg, Event { kind: "honeytoken", ip: "4.4.4.4", text: "Hidden URL x.example opened by 4.4.4.4." }, 2000000102) ?? { assert false; return }
     assert h.severity == "high" && h.title == "Hidden honeytoken URL opened"
-    let cw = apply_event(mut st, mut cur, cfg, Event { kind: "canarywebhook", text: "Canarytokens reported a trap token was used." }, 2000000103) ?? { assert false; return }
+    let cw = apply_event(mut st, mut cur, cfg, Event { kind: "canarywebhook", text: "Canarytokens: DNS hostname used from 203.0.113.9." }, 2000000103) ?? { assert false; return }
     assert cw.severity == "high" && cw.title.contains("Canarytokens")
+    let w = parse_line("canarywebhook", "canarywebhook src=203.0.113.9 kind=dns when=2027-01-01T10:00:00Z ua=curl/8 ts=1") ?? { assert false; return }
+    assert w.kind == "canarywebhook" && w.ip == "203.0.113.9" && w.text.contains("DNS hostname") && w.text.contains("203.0.113.9")
 }
 
 test "server changes show the newest recent SSH login" {
