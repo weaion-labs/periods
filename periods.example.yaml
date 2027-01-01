@@ -45,3 +45,7 @@ traps:
   sites: []
   # Sites that show the dashboard and should have traps too.
   hosts: []
+  # Optional canarytokens.org AWS key and a long random webhook path under /internal/ai/admin/.
+  aws_id: ""
+  aws_secret: ""
+  canary_webhook: ""

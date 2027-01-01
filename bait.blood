@@ -7,6 +7,8 @@ namespace periods
 pub const BAIT_ROOT: str = "/internal/"
 pub const BAIT_LOGIN: str = "/internal/login"
 pub const BAIT_AI: str = "/internal/ai/v1"
+/// Hidden URLs under this path are per visitor honeytokens. They look like an admin page.
+pub const BAIT_HIDDEN: str = "/internal/ai/admin/"
 
 @derive(std.Json)
 pub struct BaitRec { token: str = "", time: str = "", ip: str = "", host: str = "", path: str = "", agent: str = "" }
@@ -45,8 +47,16 @@ pub fn find_bait(secret: str, text: str) -> str {
     ""
 }
 
+/// A hidden URL that only a bot reading the fake files should ever open.
+pub fn hidden_url(host: str, token: str) -> str { "https://${host}${BAIT_HIDDEN}${token}" }
+
+/// True when a 16 character token was made by our secret, for any visitor or day.
+pub fn bait_token_ok(secret: str, token: str) -> bool {
+    token.len() == 16 && bait_check(secret, token[0..8]) == token[8..16]
+}
+
 pub fn bait_env(host: str, token: str) -> str {
-    "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL=https://${host}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-${token[4..12]}\n\nADMIN_URL=https://${host}${BAIT_LOGIN}\nADMIN_USER=portal-admin\nADMIN_PASSWORD=Pt-${token}\n\nAI_BASE_URL=https://${host}${BAIT_AI}\nAI_API_KEY=sk-int-${token}\n\nMAIL_MAILER=smtp\n"
+    "APP_NAME=portal\nAPP_ENV=production\nAPP_DEBUG=false\nAPP_URL=https://${host}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_DATABASE=portal\nDB_USERNAME=portal\nDB_PASSWORD=Wq7-${token[4..12]}\n\nADMIN_URL=https://${host}${BAIT_LOGIN}\nADMIN_USER=portal-admin\nADMIN_PASSWORD=Pt-${token}\n\nAI_BASE_URL=https://${host}${BAIT_AI}\nAI_API_KEY=sk-int-${token}\nAI_ADMIN_URL=${hidden_url(host, token)}\n\nMAIL_MAILER=smtp\n"
 }
 
 /// Makes the keys for this visitor and notes who took them. Returns (site, key).
@@ -87,6 +97,13 @@ pub fn spot_bait(h: view Hub, r: Req) -> bool needs { std.sys.Fs, std.sys.Clock 
     true
 }
 
+pub fn hidden_text(line: str) -> str {
+    let who = kv(line, "taker=")
+    let at = kv(line, "taken=")
+    let day = if at.len() >= 16 { at[0..16].clone().replace("T", " ") } else { "" }
+    "Hidden URL ${kv(line, "at=")} opened by ${kv(line, "ip=")}. Taken from ${kv(line, "from=")} by ${if who == kv(line, "ip=") { "the same address" } else { who }}${if day.is_empty() { "" } else { " on ${day} UTC" }}."
+}
+
 pub fn bait_text(line: str) -> str {
     let who = kv(line, "taker=")
     let at = kv(line, "taken=")
@@ -115,6 +132,8 @@ test "fake keys are different, provable and traceable" {
     assert a != bait_token("s3cret", "1.1.1.2", "x.example", "2033-05-18")
     let env = bait_env("x.example", a)
     assert find_bait("s3cret", env) == a
+    assert env.contains("AI_ADMIN_URL=https://x.example${BAIT_HIDDEN}${a}")
+    assert bait_token_ok("s3cret", a) && !bait_token_ok("other", a) && !bait_token_ok("s3cret", a[0..8].clone())
     assert find_bait("other", env).is_empty()
     assert find_bait("s3cret", "user=portal-admin&password=Pt-${a}") == a
     assert find_bait("s3cret", "Bearer sk-int-${a}") == a

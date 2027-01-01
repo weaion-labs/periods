@@ -48,7 +48,9 @@ pub struct TrapCfg { enabled: bool = false, paths: Vec<str> = [], hosts: Vec<str
     /// Other sites whose web server sends only junk paths here. They never show the dashboard.
     sites: Vec<str> = [],
     /// Optional tripwire key for the fake AWS file.
-    aws_id: str = "", aws_secret: str = "" }
+    aws_id: str = "", aws_secret: str = "",
+    /// Optional path that receives Canarytokens webhook callbacks. It lives on a trap host.
+    canary_webhook: str = "" }
 
 @derive(std.Json)
 pub struct Config {

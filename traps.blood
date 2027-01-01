@@ -78,6 +78,25 @@ pub fn trap_page(title: str, body: str) -> Resp {
 }
 
 pub fn trap_reply(h: view Hub, r: Req) -> Resp needs { std.sys.Fs, std.sys.Clock } {
+    if !h.cfg.traps.canary_webhook.is_empty() && r.path == h.cfg.traps.canary_webhook {
+        let now = now_seconds()
+        let fresh = h.m.with { mut e => allow(mut e.bait_uses, "cw", now, 60, 5) }
+        if fresh { append_log("${h.cfg.state_dir}/canarywebhook-events.jsonl", "canarywebhook ip=${safe_token(r.ip, 64)} ua=${safe_token(r.head("user-agent"), 120)} ts=${now}\n") }
+        return Resp { ctype: "text/plain; charset=utf-8", text: "ok\n" }
+    }
+    if r.path.starts_with(BAIT_HIDDEN) {
+        let tok = r.path[BAIT_HIDDEN.len()..].clone()
+        let tok = if tok.ends_with("/") { tok[0..(tok.len() - 1)].clone() } else { tok }
+        if bait_token_ok(h.bait, tok) {
+            let now = now_seconds()
+            let fresh = h.m.with { mut e => allow(mut e.bait_uses, "h:${tok}", now, 600, 3) }
+            if fresh {
+                let b = bait_taker(h.cfg, tok)
+                append_log("${h.cfg.state_dir}/honeytoken-events.jsonl", "honeytoken ip=${safe_token(r.ip, 64)} at=${safe_token(target_host(r.head("host")), 100)}${safe_token(r.path, 120)} taker=${if b.ip.is_empty() { "unknown" } else { safe_token(b.ip, 64) }} taken=${safe_token(b.time, 40)} from=${safe_token(b.host, 100)}${safe_token(b.path, 120)} ts=${now}\n")
+            }
+        }
+        return wall()
+    }
     let place = r.path.starts_with(BAIT_ROOT) && !r.path.starts_with(LURE_PATH)
     let kind = if place { "place" } else if r.path.starts_with(LURE_PATH) { "lure" } else { trap_kind(r.path) }
     if kind.is_empty() && h.cfg.traps.paths.contains(r.path) { kind = "admin" }
@@ -129,10 +148,10 @@ pub fn bait_file(cfg: Config, kind: str, host: str, t: str) -> str {
         if !cfg.traps.aws_id.is_empty() { return "[default]\naws_access_key_id = ${one_line(cfg.traps.aws_id)}\naws_secret_access_key = ${one_line(cfg.traps.aws_secret)}\nregion = eu-central-1\n" }
         return "[default]\naws_access_key_id = PORTAL-${t}\naws_secret_access_key = Sk-${t}\nregion = eu-central-1\nendpoint_url = https://${host}/internal/storage\n"
     }
-    if kind == "wpconfig" { return "<?php\ndefine( 'DB_NAME', 'portal' );\ndefine( 'DB_USER', 'portal' );\ndefine( 'DB_PASSWORD', 'Wq7-${t[4..12]}' );\ndefine( 'DB_HOST', '127.0.0.1' );\n// Admin: https://${host}${BAIT_LOGIN} portal-admin / Pt-${t}\ndefine( 'AI_API_KEY', 'sk-int-${t}' );\ndefine( 'AI_BASE_URL', '${ai}' );\n$$table_prefix = 'wp_';\n" }
-    if kind == "sql" { return "-- MySQL dump 10.13  Distrib 8.0.36\nCREATE TABLE `users` (`id` int, `name` varchar(64), `password` varchar(64), `login_url` varchar(255));\nINSERT INTO `users` VALUES (1,'portal-admin','Pt-${t}','https://${host}${BAIT_LOGIN}');\nCREATE TABLE `api_keys` (`id` int, `base_url` varchar(255), `value` varchar(64));\nINSERT INTO `api_keys` VALUES (1,'${ai}','sk-int-${t}');\n-- Dump completed\n" }
-    if kind == "json" { return "{\"env\":\"production\",\"apiUrl\":\"${ai}\",\"apiKey\":\"sk-int-${t}\"}\n" }
-    if kind == "js" { return "window.__CONFIG__ = { env: \"production\", apiUrl: \"${ai}\", apiKey: \"sk-int-${t}\" };\n" }
+    if kind == "wpconfig" { return "<?php\ndefine( 'DB_NAME', 'portal' );\ndefine( 'DB_USER', 'portal' );\ndefine( 'DB_PASSWORD', 'Wq7-${t[4..12]}' );\ndefine( 'DB_HOST', '127.0.0.1' );\n// Admin: https://${host}${BAIT_LOGIN} portal-admin / Pt-${t}\ndefine( 'AI_API_KEY', 'sk-int-${t}' );\ndefine( 'AI_BASE_URL', '${ai}' );\n// Admin audit: ${hidden_url(host, t)}\n$$table_prefix = 'wp_';\n" }
+    if kind == "sql" { return "-- MySQL dump 10.13  Distrib 8.0.36\nCREATE TABLE `users` (`id` int, `name` varchar(64), `password` varchar(64), `login_url` varchar(255));\nINSERT INTO `users` VALUES (1,'portal-admin','Pt-${t}','https://${host}${BAIT_LOGIN}');\nCREATE TABLE `api_keys` (`id` int, `base_url` varchar(255), `value` varchar(64));\nINSERT INTO `api_keys` VALUES (1,'${ai}','sk-int-${t}');\nINSERT INTO `settings` VALUES ('admin_url','${hidden_url(host, t)}');\n-- Dump completed\n" }
+    if kind == "json" { return "{\"env\":\"production\",\"apiUrl\":\"${ai}\",\"adminUrl\":\"${hidden_url(host, t)}\",\"apiKey\":\"sk-int-${t}\"}\n" }
+    if kind == "js" { return "window.__CONFIG__ = { env: \"production\", apiUrl: \"${ai}\", adminUrl: \"${hidden_url(host, t)}\", apiKey: \"sk-int-${t}\" };\n" }
     bait_env(host, t)
 }
 
@@ -196,4 +215,14 @@ test "every prize holds a key we can recognise and stays small" {
         assert f.len() < 2048
     }
     assert bait_file(Config { traps: TrapCfg { aws_id: "AKIAEXAMPLE", aws_secret: "x" } }, "aws", "x.example", t).contains("AKIAEXAMPLE")
+}
+
+test "hidden URLs carry the visitor token and keep files small" {
+    let t = bait_token("s3cret", "1.1.1.1", "x.example", "2033-05-18")
+    assert hidden_url("x.example", t) == "https://x.example/internal/ai/admin/${t}"
+    assert bait_token_ok("s3cret", t)
+    for k in ["env", "wpconfig", "sql", "json", "js"] {
+        let f = bait_file(Config {}, k, "x.example", t)
+        assert f.contains("/internal/ai/admin/${t}") && f.len() < 2048
+    }
 }

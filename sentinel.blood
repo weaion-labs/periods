@@ -136,6 +136,8 @@ pub fn parse_line(parser: str, line: str) -> Option<Event> {
         return .Some(Event { kind: "trap", ip: kv(t, "ip="), user: kv(t, "path="), text: "${kv(t, "host=")}${kv(t, "path=")} ua ${kv(t, "ua=")}" })
     }
     if parser == "bait" { return .Some(Event { kind: "bait", ip: kv(t, "ip="), text: bait_text(t) }) }
+    if parser == "honeytoken" { return .Some(Event { kind: "honeytoken", ip: kv(t, "ip="), text: hidden_text(t) }) }
+    if parser == "canarywebhook" { return .Some(Event { kind: "canarywebhook", text: "Canarytokens reported a trap token was used. No real access. Check the Canarytokens email for details." }) }
     parse_sshd(t)
 }
 
@@ -145,6 +147,8 @@ pub fn rule_for(kind: str) -> Option<Rule> {
     if kind == "ssh_after_fails" { return .Some(Rule { id: "SSH_SUCCESS_AFTER_FAILURES", severity: "critical", score: 95, title: "SSH login after repeated failures" }) }
     if kind == "ssh_new_ip" { return .Some(Rule { id: "SSH_NEW_LOGIN_IP", severity: "high", score: 80, title: "SSH login from a new IP" }) }
     if kind == "bait" { return .Some(Rule { id: "FAKE_KEY_USED", severity: "high", score: 85, title: "Someone used a stolen fake key" }) }
+    if kind == "honeytoken" { return .Some(Rule { id: "HIDDEN_URL_OPENED", severity: "high", score: 90, title: "Hidden honeytoken URL opened" }) }
+    if kind == "canarywebhook" { return .Some(Rule { id: "CANARYTOKEN_TRIGGERED", severity: "high", score: 95, title: "Canarytokens alarm: trap token used" }) }
     if kind == "new_keys" { return .Some(Rule { id: "NEW_SSH_KEY", severity: "critical", score: 95, title: "New SSH key on the server" }) }
     if kind == "new_accounts" { return .Some(Rule { id: "NEW_ACCOUNT", severity: "critical", score: 95, title: "Account or sudo rights changed" }) }
     if kind == "new_ports" { return .Some(Rule { id: "NEW_PORT", severity: "high", score: 80, title: "New open port" }) }
@@ -164,6 +168,8 @@ pub fn next_steps(rule: str) -> Vec<str> {
     if rule == "WEB_SENSITIVE_EXPOSED" { return ["Open the path yourself and stop the site from serving it.", "Change every secret that was in the file."] }
     if rule == "CANARY_TOUCHED" || rule == "CANARY_MISSING" { return ["Nobody should touch this file. Check recent logins and running processes."] }
     if rule == "FAKE_KEY_USED" { return ["Nothing was lost, the key is fake.", "Someone is really trying to get in, so check that the recent SSH logins are yours."] }
+    if rule == "HIDDEN_URL_OPENED" { return ["No normal visitor should know this URL. It was in a fake file.", "Check the address and its other activity. No real data was exposed."] }
+    if rule == "CANARYTOKEN_TRIGGERED" { return ["A trap key was used outside your server. Nothing real is behind it.", "Open the Canarytokens email for the source address and activity."] }
     if rule.starts_with("NEW_") || rule == "LOGIN_SETTINGS" { return ["If you or an update did this, resolve it.", "If not, someone may be on the server: undo the change, then check the SSH logins and keys."] }
     ["Check that this was expected."]
 }
@@ -539,7 +545,7 @@ pub fn cmd_run_loop(cfg0: Config, path: str, iterations: u64) -> u8 needs { App 
         for s in cfg.sources {
             if s.kind == "command" { read_command(mut cur, mut errs, s, now, mut events) } else { read_log(mut cur, mut errs, s.name, s.path, s.parser, true, mut events) }
         }
-        for f in [("honey", "honey-events.jsonl", "honeyport"), ("webtrap", "webtrap-events.jsonl", "webtrap"), ("bait", "bait-events.jsonl", "bait")] {
+        for f in [("honey", "honey-events.jsonl", "honeyport"), ("webtrap", "webtrap-events.jsonl", "webtrap"), ("bait", "bait-events.jsonl", "bait"), ("honeytoken", "honeytoken-events.jsonl", "honeytoken"), ("canarywebhook", "canarywebhook-events.jsonl", "canarywebhook")] {
             let p = "${cfg.state_dir}/${f.1}"
             if file_there(p) { read_log(mut cur, mut errs, f.0, p, f.2, false, mut events) }
         }
@@ -721,6 +727,10 @@ test "only logins that matter raise alerts" {
     assert k.severity == "critical"
     let f = apply_event(mut st, mut cur, cfg, Event { kind: "bait", ip: "3.3.3.3", text: "x" }, 2000000101) ?? { assert false; return }
     assert f.severity == "high"
+    let h = apply_event(mut st, mut cur, cfg, Event { kind: "honeytoken", ip: "4.4.4.4", text: "Hidden URL x.example opened by 4.4.4.4." }, 2000000102) ?? { assert false; return }
+    assert h.severity == "high" && h.title == "Hidden honeytoken URL opened"
+    let cw = apply_event(mut st, mut cur, cfg, Event { kind: "canarywebhook", text: "Canarytokens reported a trap token was used." }, 2000000103) ?? { assert false; return }
+    assert cw.severity == "high" && cw.title.contains("Canarytokens")
 }
 
 test "server changes show the newest recent SSH login" {

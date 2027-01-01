@@ -181,8 +181,14 @@ Don't use it on sites that run PHP.
 All traps together answer at most 10 times a second and never use more than 8 of the 40 workers. In
 a test with 10,000 requests from 1,000 addresses, the dashboard still answered within 7 ms.
 
+Fake files also carry a hidden per-visitor URL. Only a bot reading the fake files should open it,
+and opening one raises a high alert. No real page exists there.
+
 For a fake AWS key that reports back from Amazon, make one at
 [canarytokens.org](https://canarytokens.org) and put it in `traps.aws_id` and `traps.aws_secret`.
+To get its alert in Periods too, set `traps.canary_webhook` to a long random path under the trap
+path, such as `/internal/ai/admin/audit-...`, and use `https://<site><path>` as the webhook URL
+when creating the token.
 
 [`deploy/ssh-keys-only.sh`](deploy/ssh-keys-only.sh) turns off password logins over SSH, so there is
 nothing left to guess. It undoes itself after about five minutes unless you confirm that a new login
