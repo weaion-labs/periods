@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { formatClock } from '../lib/format'
 import type { ConfigState, LintDiagnostic, LiveValidationReport, MonitorConfig, MonitorView } from '../types/periods'
+import { useConfirm } from './ConfirmDialog'
 
 interface ConfigViewProps {
   monitors: MonitorView[]
@@ -459,6 +460,7 @@ function GeneralSettings({
   const [metrics, setMetrics] = useState(state.settings.metrics)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<Banner>(null)
+  const confirm = useConfirm()
 
   useEffect(() => {
     setTitle(state.settings.title)
@@ -477,7 +479,7 @@ function GeneralSettings({
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!changed || titleError || busy) return
-    if (dirtyEditor && !window.confirm('You have unsaved YAML edits. Saving settings will discard them. Continue?')) return
+    if (dirtyEditor && !(await confirm({ title: 'Discard unsaved YAML edits?', message: 'Saving settings will discard your unsaved YAML changes. Continue?', confirmLabel: 'Save settings' }))) return
     setBusy(true)
     setMsg(null)
     try {
@@ -567,6 +569,7 @@ function MonitorList({
   onDeleted: () => void
 }) {
   const [busyId, setBusyId] = useState<string | null>(null)
+  const confirm = useConfirm()
   const sorted = useMemo(
     () => [...monitors].sort((a, b) => (a.config.group || '').localeCompare(b.config.group || '') || a.config.name.localeCompare(b.config.name)),
     [monitors]
@@ -593,7 +596,13 @@ function MonitorList({
             className="btn btn-ghost !py-0.5 !px-2 !text-[11.5px] hover:!bg-[var(--coral)]"
             disabled={busyId === m.config.id}
             onClick={async () => {
-              if (!window.confirm(`Delete monitor "${m.config.name}"?`)) return
+              const ok = await confirm({
+                title: 'Delete monitor?',
+                message: `Delete monitor "${m.config.name}"? This cannot be undone.`,
+                confirmLabel: 'Delete monitor',
+                danger: true,
+              })
+              if (!ok) return
               setBusyId(m.config.id)
               try {
                 await api.deleteMonitor(m.config.id)
@@ -613,6 +622,7 @@ function MonitorList({
 
 function RevisionList({ state, onRestored }: { state: ConfigState; onRestored: () => void | Promise<void> }) {
   const [busy, setBusy] = useState<string | null>(null)
+  const confirm = useConfirm()
   return (
     <ul className="space-y-1.5 max-h-28 overflow-y-auto">
       {state.revisions.map((r) => (
@@ -627,7 +637,12 @@ function RevisionList({ state, onRestored }: { state: ConfigState; onRestored: (
             disabled={busy === r.revision}
             className="btn btn-ghost !py-0.5 !px-2 !text-[11.5px] shrink-0"
             onClick={async () => {
-              if (!window.confirm(`Restore revision ${r.revision.slice(0, 8)}?`)) return
+              const ok = await confirm({
+                title: 'Restore revision?',
+                message: `Restore revision ${r.revision.slice(0, 8)}? Current monitor settings will be replaced.`,
+                confirmLabel: 'Restore revision',
+              })
+              if (!ok) return
               setBusy(r.revision)
               try {
                 await api.rollbackConfig(r.revision)

@@ -11,6 +11,7 @@ import {
 import type { MonitorConfig, MonitorView } from '../types/periods'
 import { LatencyAreaChart } from './Sparkline'
 import { DayStrip } from './DayStrip'
+import { useConfirm } from './ConfirmDialog'
 
 interface TelemetryDrawerProps {
   monitorId: string | null
@@ -33,6 +34,7 @@ export function TelemetryDrawer({
   const [probing, setProbing] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const confirm = useConfirm()
 
   useEffect(() => {
     if (!monitorId) {
@@ -88,7 +90,13 @@ export function TelemetryDrawer({
   }
 
   const handleDelete = async () => {
-    if (!window.confirm(`Delete monitor "${detail.config.name}" and its telemetry history?`)) return
+    const ok = await confirm({
+      title: 'Delete monitor and history?',
+      message: `Delete monitor "${detail.config.name}" and its telemetry history? This cannot be undone.`,
+      confirmLabel: 'Delete monitor',
+      danger: true,
+    })
+    if (!ok) return
     try {
       await api.deleteMonitor(detail.config.id)
       onDeleted()

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { formatClock, formatDurationSeconds, formatRelativeTime } from '../lib/format'
 import type { Incident } from '../types/periods'
+import { useConfirm } from './ConfirmDialog'
 
 interface IncidentsViewProps {
   incidents: Incident[]
@@ -14,6 +15,7 @@ export function IncidentsView({ incidents, onSelectMonitor, onChanged }: Inciden
   const [busyId, setBusyId] = useState<string | null>(null)
   const [clearing, setClearing] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const confirm = useConfirm()
 
   useEffect(() => {
     if (!notice) return
@@ -57,7 +59,8 @@ export function IncidentsView({ incidents, onSelectMonitor, onChanged }: Inciden
 
   const clear = async (status: 'resolved' | 'all') => {
     const label = status === 'all' ? 'every incident, including open ones' : 'all resolved incidents'
-    if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return
+    const ok = await confirm({ title: 'Delete incidents?', message: `Delete ${label}? This cannot be undone.`, confirmLabel: 'Delete', danger: true })
+    if (!ok) return
     setClearing(true)
     try {
       const res = await api.clearIncidents(status)

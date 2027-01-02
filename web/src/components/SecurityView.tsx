@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { formatCount, formatDayTime, formatRelativeTime } from '../lib/format'
 import { AttackersCard } from './AttackersCard'
+import { useConfirm } from './ConfirmDialog'
 import type { SecurityCase, SecurityView as Security, Severity } from '../types/periods'
 
 const SEV_COLOR: Record<Severity, string> = {
@@ -20,6 +21,7 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
   const [tab, setTab] = useState<'open' | 'resolved'>('open')
   const [openId, setOpenId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const confirm = useConfirm()
 
   const load = useCallback(async () => {
     try {
@@ -118,7 +120,14 @@ export function SecurityView({ onChanged }: { onChanged: () => void }) {
                   type="button"
                   disabled={busy}
                   onClick={() => {
-                    if (window.confirm(`Resolve all ${open.length} open cases?`)) void act(() => api.resolveAllCases())
+                    void (async () => {
+                      const ok = await confirm({
+                        title: 'Resolve all open cases?',
+                        message: `Mark all ${open.length} open cases as resolved?`,
+                        confirmLabel: 'Resolve all',
+                      })
+                      if (ok) await act(() => api.resolveAllCases())
+                    })()
                   }}
                   className="btn !py-1 !px-2.5 !text-[11.5px]"
                 >

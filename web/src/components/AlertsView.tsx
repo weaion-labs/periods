@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { formatClock } from '../lib/format'
 import type { AlertEvent, AlertProviderInput, AlertProviderView } from '../types/periods'
+import { useConfirm } from './ConfirmDialog'
 
 interface AlertsViewProps {
   providers: AlertProviderView[]
@@ -58,6 +59,7 @@ export function AlertsView({ providers, onChanged }: AlertsViewProps) {
   const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; text: string }>>({})
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const confirm = useConfirm()
 
   const [editingId, setEditingId] = useState<string | null>(null)
   const [kind, setKind] = useState<ProviderKind>('ntfy')
@@ -196,7 +198,13 @@ export function AlertsView({ providers, onChanged }: AlertsViewProps) {
   }
 
   const handleDelete = async (p: AlertProviderView) => {
-    if (!window.confirm(`Delete notification channel "${p.name}"?`)) return
+    const ok = await confirm({
+      title: 'Delete notification channel?',
+      message: `Delete notification channel "${p.name}"? This cannot be undone.`,
+      confirmLabel: 'Delete channel',
+      danger: true,
+    })
+    if (!ok) return
     try {
       await api.deleteProvider(p.id)
       if (editingId === p.id) resetForm('ntfy')
