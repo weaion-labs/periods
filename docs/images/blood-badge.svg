@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 56" role="img" aria-label="Traps for bots, written in Blood">
+  <rect x="1" y="1" width="558" height="54" rx="9" fill="#0b0607" stroke="#d9102e" stroke-width="2"/>
+  <rect x="8" y="8" width="544" height="40" rx="6" fill="#4a0a16"/>
+  <g transform="translate(22 12) scale(1.35)" shape-rendering="crispEdges">
+    <path fill="#d9102e" d="M15 5h2v3h2v4h2v3h2v3h1v5h-2v2h-2v2h-8v-2h-2v-2H8v-5h1v-3h2v-3h2V8h2z"/>
+    <path fill="#ff9aa5" d="M11 18h2v4h2v2h-3v-2h-1z"/>
+  </g>
+  <text x="67" y="35" fill="#f5e9e4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="700" letter-spacing="1.2">TRAPS FOR BOTS / WRITTEN IN BLOOD</text>
+</svg>

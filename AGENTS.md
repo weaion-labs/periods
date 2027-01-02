@@ -1,6 +1,6 @@
 # Periods developer notes
 
-Periods is a small observe-only uptime, traffic and security tool for one server, written in Blood.
+Periods is a small observe-only trap and watch tool for one server, with uptime, traffic and security checks, written in Blood.
 Read `README.md` first. Keep it light, quiet and safe for real sites.
 
 ## Safety and scope

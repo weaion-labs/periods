@@ -106,6 +106,8 @@ def security(root, now):
             case(1, "SSH_NEW_LOGIN", "high", "SSH login from a new address", "deploy logged in from 198.51.100.24", ["If this was you, resolve it.", "If not, remove the key and change the password."], ip="198.51.100.24"),
             case(2, "FAKE_KEY_USED", "high", "Someone used a stolen fake key", "Used at candles.example.com/internal/ai/v1/models. Taken from candles.example.com/.env by 203.0.113.48.", ["Nothing was lost, the key is fake.", "Someone is really trying to get in, so check that the recent SSH logins are yours."], ip="203.0.113.201", ago=3800),
             case(3, "WEB_SENSITIVE_EXPOSED", "critical", "A secret file is readable on the web", "blog.example.net/.env answered 200 with 412 bytes", ["Change every secret that was in the file."], status="resolved", ago=400000),
+            case(4, "HIDDEN_URL_OPENED", "high", "Hidden honeytoken URL opened", "Hidden URL candles.example.com/internal/ai/admin/env/7b3c1d9e5f2a4c68 opened by 203.0.113.99. Taken from candles.example.com/.env by 198.51.100.23.", ["No normal visitor should know this URL. It was in a fake file.", "Check the address and its other activity. No real data was exposed."], ip="203.0.113.99", ago=1800),
+            case(5, "CANARYTOKEN_TRIGGERED", "high", "Canarytokens alarm: trap token used", "Canarytokens: AWS key used from 203.0.113.88 at 2030-05-18T03:30:00Z (Mozilla/5.0). No real access.", ["A trap key was used outside your server. Nothing real is behind it.", "Open the Canarytokens email for the source address and activity."], ip="203.0.113.88", ago=1200),
         ],
         "days": days,
         "logins": [{"time": iso(now - ago), "ip": ip, "user": "deploy", "fresh": ago == 3000} for ago, ip in ((90000, "192.0.2.77"), (9000, "192.0.2.77"), (3000, "198.51.100.24"))],
@@ -164,6 +166,7 @@ def shoot(base, out):
             g.click(f'nav[aria-label=Primary] >> text="{name}"')
             g.wait_for_timeout(1000)
             if name == "Security":
+                g.screenshot(path=f"{out}/traps.png")
                 g.click("section[aria-label=Cases] button[aria-expanded] >> nth=0")
                 g.click("section[aria-label=Attackers] button[aria-expanded] >> nth=0")
                 g.wait_for_timeout(500)

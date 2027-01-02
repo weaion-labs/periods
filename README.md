@@ -1,29 +1,61 @@
 <p align="center">
-  <img src="docs/images/logo.svg" alt="Periods: uptime, traffic and security for one server" width="720">
+  <img src="docs/images/logo.svg" alt="Periods: traps and watch for one server" width="720">
 </p>
 
 <p align="center">
-  Know when a site goes down, who visits it, and who is trying to break in.<br>
-  One small program and one dashboard, written in <a href="https://blood-lang.org">Blood</a>.
+  <img src="docs/images/blood-badge.svg" alt="Traps for bots, written in Blood" height="36">
 </p>
 
-![The monitors page: twelve sites in four categories, one of them slow](docs/images/monitors.png)
+<p align="center">
+  <b>Fake files for bots. Real signals for you.</b><br>
+  A small trap and watchtower for one server, written in <a href="https://blood-lang.org">Blood</a>.
+</p>
 
-> **Periods only watches.** It never blocks an address, touches a firewall, kills a process or
-> changes an account.
+![The security and traps page: cases, attackers and what bots want](docs/images/traps.png)
+
+> **Periods is a trap first, and a monitor too.** It answers bots with fake secrets and hidden
+> honeytokens, then shows who took the bait. It also watches uptime, traffic and the server itself.
+> It only watches: it never blocks an address, touches a firewall, kills a process or changes an
+> account.
+
+## Why traps first
+
+Every site has a front door and a junk drawer. Bots go straight for `.env`, `.git/config`, old
+backups and admin logins. Periods answers those requests with small fake files, keys made for each
+visitor and hidden URLs. If a key is used later, or a hidden URL is opened, you get an alert naming
+the visitor and the file it came from.
+
+The same tiny process checks your sites and reads traffic too, because knowing what is down and who
+visits should not need a second stack.
+
+**Light by design:** one small binary, no database and no container for Periods itself. After a
+fresh start the dashboard uses about 6.6 MB and the watcher 5.3 MB, with 0 huge pages. Full numbers
+are [below](#how-light-is-it).
+
+## What a bot gets
+
+| Bot asks for | It gets | You get |
+| --- | --- | --- |
+| a secret file like `.env` or `.aws/credentials` | a fake file under 2 KB with visitor-only keys | a count, or an alert when a key is used |
+| a fake login | "wrong password", then "locked" after 5 tries a day | attempts in the attacker view, passwords never stored |
+| a hidden honeytoken URL | a plain 404 | an alert naming the fake file the URL came from |
+| a fake key | a refusal | an alert with who used it and who took it |
+| a Canarytokens AWS key or DNS host | nothing real | an alert from Canarytokens, relayed into Periods |
+| random `.php` | a plain 404 | bot stats |
+| more than 30 trap hits an hour | a tiny 404 | quieter logs |
 
 ## What you get
 
 | | |
 | --- | --- |
+| **Traps** | Fake files, hidden honeypot URLs per file, fake logins, fake SSH ports, Canarytokens AWS key and DNS host. Every visitor gets different fake keys, so you know who took a key when someone uses it. |
+| **Attackers** | A short list of addresses that tried more than one way in or used a fake key, with what each one did. Everyone else stays a number. |
+| **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
+| **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. Changes also show the newest recent SSH login address as a hint. |
+| **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
 | **Uptime** | HTTP, TCP, TLS, DNS and WebSocket checks, sorted into categories, with incidents and 90 days of history. A slow site shows as slow, not down. |
 | **Traffic** | Hits, visitors, bots, AI bots and errors for every site, read from your Caddy log. No tracking script. |
-| **Security** | SSH logins from new addresses, secret files anyone can read, and tripwire files. SSH bots are just a number per day. |
-| **Attackers** | A short list of addresses that tried more than one way in or used a fake key, with what each one did. Everyone else stays a number. |
 | **Certificates** | One message when HTTPS certificates have 10 days left, and again at 3. |
-| **Server watch** | An alert when a new SSH key, account, open port, scheduled job or service shows up. Changes also show the newest recent SSH login address as a hint. |
-| **Traps** | Fake files like `/.env`, hidden honeypot URLs, fake logins and fake SSH ports. Every visitor gets different fake keys, so you know who took a key when someone uses it. A Canarytokens AWS key can report use outside the server. |
-| **Alerts** | ntfy, email, webhook, Discord, Slack, Telegram and Gotify. |
 | **Extras** | Maintenance windows, config editor with history and restore, badges, RSS and `/metrics`. |
 
 Everything older than 90 days is deleted, and logs have a size cap.
@@ -41,6 +73,8 @@ Everything older than 90 days is deleted, and logs have a size cap.
 <details>
 <summary><b>More:</b> one monitor, light mode, phone</summary>
 <br>
+
+![The monitors page: sites in four categories, one of them slow](docs/images/monitors.png)
 
 ![One monitor in detail](docs/images/monitor.png)
 
@@ -113,6 +147,91 @@ Conditions can also check the reply, like `[BODY].status == ok`, or a certificat
 [`periods.example.yaml`](periods.example.yaml) for more. Write a secret as `${NAME}` to read it from
 the environment. Saving from the dashboard removes comments from `monitors.yaml`.
 
+## Traps for bots
+
+Bots ask every site for files like `/.env`. Periods answers with small fake ones. The keys inside
+are different for every visitor, and you get an alert when someone comes back and uses one. Plain
+trap hits are only counted.
+
+### Put traps in front of a site
+
+1. Add the site to `traps.sites` in `periods.yaml`, build the config again and restart Periods. Sites
+   listed there only ever show traps, never the dashboard.
+2. Print the block for your web server with `periods traps --caddy` or `periods traps --nginx`. It
+   sends only junk paths to Periods. If Periods is down, only those paths fail.
+
+On Caddy, a script can do step 2. It keeps a backup, reloads without a restart and puts the old file
+back if any site starts to answer differently:
+
+```sh
+sudo bash deploy/caddy-traps.sh /path/to/periods 127.0.0.1:8787 example.com
+```
+
+Don't use it on sites that run PHP or serve real `config.json` / `config.js` files. Static or
+trap-only sites are the safe fit. Never point a real `.well-known` path or app route at the traps.
+
+### Trap settings
+
+| Setting | What it does |
+| --- | --- |
+| `traps.enabled` | Turn the trap handlers on. |
+| `traps.sites` | Sites that send only junk paths here and never show the dashboard. |
+| `traps.hosts` | Sites that show the dashboard and should also serve traps on trap paths. |
+| `traps.paths` | Extra exact paths to treat as traps on those hosts. |
+| `traps.aws_id`, `traps.aws_secret` | Optional Canarytokens AWS key put in fake AWS, `.env` and JSON files. |
+| `traps.canary_webhook` | Optional long random path that receives Canarytokens alerts. |
+| `traps.dns_host` | Optional Canarytokens DNS name used as a fake mail host. |
+
+### Every trap in the box
+
+| Trap family | Paths | What it answers |
+| --- | --- | --- |
+| Environment | `.env`, `.env.*`, `.env_*`, `.env-*` in any folder | Fake app settings, DB values, admin login and AI key. |
+| Git | `.git/config`, `.git/HEAD` | Small fake repository config or branch ref. Other `.git/*` paths get a plain 404. |
+| Cloud keys | `.aws/credentials`, `.aws/config` | Fake AWS keys, or the real Canarytokens AWS key when set. |
+| WordPress | `wp-config.*`, `.wp-config*`, `wp-config-*`, `wp-login.php`, `wp-admin*` | Fake config or a wrong-password login page. |
+| XML-RPC | `xmlrpc.php` | XML-RPC "incorrect username or password" fault. |
+| Backups | `*.sql` | Small fake MySQL dump with visitor keys. |
+| JSON config | `config.json`, `runtime-config.json`, `firebase-config.json`, `env.json` | Fake JSON with API URL, admin URL and keys. |
+| JS config | `config.js`, `runtime-config.js`, `env.js` | Fake `window.__CONFIG__` with the same trap values. |
+| Admin pages | `/admin`, `/administrator`, `/phpmyadmin`, `/pma` | Fake sign-in page that never succeeds. |
+| Other junk | random `*.php`, `.php.bak`, `/wp-*`, `/cgi-bin/*`, `/vendor/*`, `/actuator*`, hidden dot paths except `.well-known` | Plain 404. |
+| Fake internal | `/internal/login`, `/internal/ai/v1/models`, `/internal/ai/*`, `/internal/storage*` | Fake admin login, fake AI API and S3-style errors. |
+| Hidden URLs | `/internal/ai/admin/<file>/<token>` for `env`, `wp`, `sql`, `json`, `js` | Plain 404, plus a high alert naming the fake file it came from. |
+| Backup lure | `/internal/backup-2024/` from the dashboard `robots.txt` | Small fake archive listing with hidden links. |
+| Fake SSH | Optional `honeyports` listener | Records usernames and passwords people try; never accepts a login. |
+
+### What the traps do
+
+| What a bot does | What it gets |
+|---|---|
+| asks for a secret file | a fake one under 2 KB, the same one all day |
+| tries to log in | "wrong password", and "locked" after 5 tries a day |
+| uses a fake key | a refusal, and you get an alert |
+| opens a hidden URL | a plain 404, and you get an alert with the source file |
+| comes back more than 30 times an hour | a tiny 404 |
+
+All traps together answer at most 10 times a second and never use more than 8 of the 40 workers. In
+a test with 10,000 requests from 1,000 addresses, the dashboard still answered within 7 ms.
+
+Fake files carry hidden per-visitor URLs, one per file. Only a bot reading a fake file should open
+one, and opening it raises a high alert naming that file. No real page exists there.
+
+For a fake AWS key that reports back from Amazon, make one at
+[canarytokens.org](https://canarytokens.org) and put it in `traps.aws_id` and `traps.aws_secret`.
+The fake `.env` and `config.json` also include it, so a bot that grabs only one of those still trips
+the key. A free DNS token can go in `traps.dns_host` and appears as a mail server host.
+
+To get Canarytokens alerts in Periods too, set `traps.canary_webhook` to a long random path under
+the trap path, such as `/internal/ai/admin/audit-...`, and use `https://<site><path>` as the webhook
+URL when creating the token. Periods keeps only the source address, token type, time and user agent
+from the webhook. It never stores the management link or token secret, and it ignores the test call
+sent when a webhook is saved.
+
+[`deploy/ssh-keys-only.sh`](deploy/ssh-keys-only.sh) turns off password logins over SSH, so there is
+nothing left to guess. It undoes itself after about five minutes unless you confirm that a new login
+works.
+
 <details>
 <summary><b>Install it on your phone</b></summary>
 <br>
@@ -146,58 +265,6 @@ Periods must be able to read the log.
 [`deploy/caddy-periods-log.py`](deploy/caddy-periods-log.py) prints a copy of your Caddyfile with this
 added to every site. Its version also keeps cookies, login headers and common secrets in links out of
 the log.
-
-</details>
-
-<details>
-<summary><b>Traps for bots</b></summary>
-<br>
-
-Bots ask every site for files like `/.env`. Periods can answer with small fake ones. The keys inside
-are different for every visitor, and you get an alert when someone comes back and uses one. Plain
-trap hits are only counted.
-
-1. Add the site to `traps.sites` in `periods.yaml`, build the config again and restart Periods. Sites
-   listed there only ever show traps, never the dashboard.
-2. Print the block for your web server with `periods traps --caddy` or `periods traps --nginx`. It
-   sends only junk paths to Periods. If Periods is down, only those paths fail.
-
-On Caddy, a script can do step 2. It keeps a backup, reloads without a restart and puts the old file
-back if any site starts to answer differently:
-
-```sh
-sudo bash deploy/caddy-traps.sh /path/to/periods 127.0.0.1:8787 example.com
-```
-
-Don't use it on sites that run PHP or serve real `config.json` / `config.js` files.
-
-| What a bot does | What it gets |
-|---|---|
-| asks for a secret file | a fake one under 2 KB, the same one all day |
-| tries to log in | "wrong password", and "locked" after 5 tries a day |
-| uses a fake key | a refusal, and you get an alert |
-| comes back more than 30 times an hour | a tiny 404 |
-
-All traps together answer at most 10 times a second and never use more than 8 of the 40 workers. In
-a test with 10,000 requests from 1,000 addresses, the dashboard still answered within 7 ms.
-
-Fake files also carry hidden per-visitor URLs, one per file. Only a bot reading a fake file should
-open one, and opening it raises a high alert naming that file. No real page exists there.
-
-For a fake AWS key that reports back from Amazon, make one at
-[canarytokens.org](https://canarytokens.org) and put it in `traps.aws_id` and `traps.aws_secret`.
-The fake `.env` and `config.json` also include it, so a bot that grabs only one of those still trips
-the key. A free DNS token can go in `traps.dns_host` and appears as a mail server host.
-
-To get Canarytokens alerts in Periods too, set `traps.canary_webhook` to a long random path under
-the trap path, such as `/internal/ai/admin/audit-...`, and use `https://<site><path>` as the webhook
-URL when creating the token. Periods keeps only the source address, token type, time and user agent
-from the webhook. It never stores the management link or token secret, and it ignores the test call
-sent when a webhook is saved.
-
-[`deploy/ssh-keys-only.sh`](deploy/ssh-keys-only.sh) turns off password logins over SSH, so there is
-nothing left to guess. It undoes itself after about five minutes unless you confirm that a new login
-works.
 
 </details>
 
